@@ -1,0 +1,8 @@
+- [engine] started: read contracts; writing engine modules
+- [engine] all engine modules written (send, prepare, host, runner, report, perf, mock, capture, monitor, git, tools, mcp stdio/http, agent)
+- [engine] cli written (run, perf, mock, import, export, codegen, lint, docs, mcp, send); waiting on net to compile
+- [engine] tests written: crates/engine/tests/{send,servers,ai}.rs, crates/cli/tests/cli.rs; not yet run
+- [engine] engine compiles; 18 integration tests pass (send, runner, perf, mock, capture, monitor, git, mcp, agent)
+- [engine] DONE: engine (18 tests) + cli (3 tests) pass. Gaps: net has no connection pooling (perf can exhaust ephemeral ports); no mock scenarios/scripted handlers, perf pause/resume, monitor cron/notify. CLI vault = <app_dir>/vault.json via PACKET_VAULT_PASSPHRASE
+- [engine] follow-ups started: mock scenarios/stateful/handler, pause, distributions, cron/retries, webhook, datasets, query cmd, --persist
+- [engine] follow-ups DONE (24 engine + 4 cli tests pass): mock scenarios/stateful/JS handler, pause (Options.pause), perf Distribution, monitor cron/retries/schedule_with_alerts, webhook, Engine.datasets + pm.datasets + 'query' cmd (<workspace>/datasets.json), run --persist, environment_name set

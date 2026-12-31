@@ -1,0 +1,4 @@
+- graphql.rs: introspection, SDL, query builder + tests written
+- grpc/ (schema, reflection v1/v1alpha, 4 call kinds, tests), graphql subscriptions: written, compiling
+- mcp/ (stdio, streamable HTTP, SSE) and ai/ (anthropic, openai-compat, google) written with tests; next: compile/test
+- all rpc modules compile; my tests (graphql, grpc, mcp, ai) pass. Gaps: .proto URL import, AI tools/attachments, bedrock SigV4

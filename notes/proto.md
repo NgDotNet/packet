@@ -1,0 +1,4 @@
+- lib.rs/common.rs/tls.rs done (connect, Ctx, dial, client_config)
+- ws.rs, socketio.rs+socketio/packet.rs, mqtt.rs+mqtt/codec.rs, kafka.rs written; tests in crates/proto/tests/sessions.rs (run after rpc's files compile)
+- all proto tests pass (21 unit + 9 session). Not done: auto-reconnect (no contract field), proxy for session protocols, Kafka untested against a broker
+- follow-up done: Request.options (reconnect, limits, will/MQTT5, kafka, grpc, ai), proxy (src/proxy.rs), TLS/mTLS/proxy tests with fixtures in crates/proto/tests/fixtures (EC keys must have a 32-byte scalar; LibreSSL sometimes writes 31, which ring rejects). 26 unit + 19 session tests pass. Untested: Kafka broker, HTTPS proxy, PFX. Open: ai.tools.

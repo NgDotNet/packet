@@ -1,0 +1,4 @@
+- [guirun] started: views/pagekit.rs helpers + runner page (runner/{config,results}.rs) written; next perf, monitors, mocks, capture, tests
+- [guirun] runner + performance pages written; now monitors, mocks, capture
+- [guirun] all five pages written (monitors, mocks, capture/webhooks); scheduler started from AppState::new; now compile, screenshots, tests
+- [guirun] DONE: runner, performance, monitors, mocks, capture+webhooks pages; demos (runner|performance|monitors|mocks|capture|webhooks) checked light/dark; views/guirun_tests.rs (7 real-engine tests); shared edits: demo.rs match arms, views/mod.rs (pagekit, tests mod), state.rs AppState::new starts monitors::start when persist.

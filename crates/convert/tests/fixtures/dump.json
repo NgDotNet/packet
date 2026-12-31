@@ -1,0 +1,1 @@
+{"version":1,"collections":[{"info":{"name":"A","schema":"v2.1.0"},"item":[]}],"environments":[{"name":"dev","values":[{"key":"k","value":"v","type":"secret"}]}],"globals":[{"key":"g","value":"1","enabled":false}]}

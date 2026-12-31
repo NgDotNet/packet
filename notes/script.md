@@ -1,0 +1,3 @@
+- [core] store.rs, vault.rs, dynvars.rs done (7 tests pass; PACKET_HOME overrides app dir; Secret::allows, Vault::keychain_{store,load,delete}, store::write_atomic added)
+- [script] pm.* sandbox complete (crates/script/src/{lib,sandbox,native,visualizer}.rs + js/); 16 integration tests pass (cargo test -p packet-script)
+- [script] follow-ups done: Info.environment_name/pm.environment.name, Host::dataset_query (defaulted) + pm.datasets, pm.message, crypto.subtle.digest, CryptoJS SHA3/RIPEMD160, cheerio subset; 19 tests pass. Engine/app still need to set environment_name (and may implement dataset_query).

@@ -1,0 +1,9 @@
+syntax = "proto3";
+package demo.v1;
+import "google/protobuf/timestamp.proto";
+message HelloRequest { string name = 1; repeated int32 ids = 2; google.protobuf.Timestamp at = 3; map<string, bool> m = 4; HelloRequest child = 5; }
+message HelloReply { string message = 1; }
+service Greeter {
+  rpc SayHello (HelloRequest) returns (HelloReply);
+  rpc Chat (stream HelloRequest) returns (stream HelloReply);
+}

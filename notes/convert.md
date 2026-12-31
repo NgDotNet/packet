@@ -1,0 +1,5 @@
+- import/ written (curl, postman v1/v2, env/dump, v3+zip, openapi, har, graphql, wsdl, raml, proto, .http); next codegen/export/docs/lint/tests
+- codegen/ (35 targets) written
+- export.rs docs.rs lint/ written; next: compile, tests
+- crate compiles (lib). next: tests
+- tests pass (import 14, codegen 8, export/docs 4, lint 5); convert DONE

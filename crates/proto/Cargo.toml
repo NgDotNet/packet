@@ -1,0 +1,46 @@
+[package]
+name = "packet-proto"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+packet-core.workspace = true
+packet-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+parking_lot.workspace = true
+base64.workspace = true
+regex.workspace = true
+url.workspace = true
+tokio.workspace = true
+http.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+prost-reflect.workspace = true
+protox.workspace = true
+rumqttc.workspace = true
+rskafka = { workspace = true, features = ["transport-tls"] }
+rand.workspace = true
+percent-encoding.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+graphql-parser.workspace = true
+tokio-util.workspace = true
+rustls-native-certs.workspace = true
+webpki-roots.workspace = true
+p12-keystore.workspace = true
+tokio-socks.workspace = true

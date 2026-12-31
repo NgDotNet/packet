@@ -1,0 +1,7 @@
+- started: design = own HTTP/1.1 codec (hyper cannot send preserved header case) + hyper h2; added deps httparse, pkcs8, rsa
+- done: cookies.rs, http/{url,body,tls,proxy,connect,h1,decode,sse}.rs written (not yet compiled); next: http/mod.rs, auth, oauth2, tests
+- done: http/{mod,transport}.rs written; next auth, oauth2, tests
+- done: auth/ (all schemes); next oauth2.rs, compile, integration tests
+- done: all modules compile; 27 tests pass (cargo test -p packet-net); finished
+- follow-up started: keep-alive pool (http/pool.rs), max_header_bytes/strict_http
+- follow-up done: pool, without_pool, max_header_bytes, strict_http; tests pass

@@ -1,0 +1,5 @@
+{"swagger":"2.0","info":{"title":"Old","version":"1"},"host":"old.example.com","basePath":"/api","schemes":["https"],
+ "securityDefinitions":{"basic":{"type":"basic"}},"security":[{"basic":[]}],
+ "paths":{"/upload":{"post":{"consumes":["multipart/form-data"],"parameters":[{"in":"formData","name":"file","type":"file","required":true},{"in":"formData","name":"note","type":"string"}],"responses":{"200":{"description":"ok"}}}},
+ "/items":{"post":{"parameters":[{"in":"body","name":"body","schema":{"$ref":"#/definitions/Item"}}],"responses":{"201":{"description":"made","schema":{"$ref":"#/definitions/Item"}}}}}},
+ "definitions":{"Item":{"type":"object","properties":{"n":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#/definitions/Item"}}}}}}

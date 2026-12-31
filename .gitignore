@@ -1,0 +1,11 @@
+target/
+.DS_Store
+ref/
+/re/
+/tools/
+/STATE.md
+/BUILD_BRIEF.md
+/docs/FEATURES.md
+/docs/FEATURES.head.md
+/docs/status.tsv
+/pending/

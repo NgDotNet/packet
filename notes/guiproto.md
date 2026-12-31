@@ -1,0 +1,3 @@
+- [guiproto] views/stream/* (ws, sio, grpc, mqtt, kafka, mcp, ai, timeline) + views/graphql.rs written; 12 stream tests pass; now checking screenshots (--demo websocket|socketio|grpc|mqtt|kafka|mcp|mcp-request|ai-request|graphql)
+- [guiproto] DONE: protocol editors, timeline, GraphQL explorer, screenshots checked; `cargo test -p packet` passes. Small hooks in views/{body,header,mod}.rs, demo.rs, theme.rs (method colours), Cargo.toml (base64 + dev-deps).
+- Open: engine::prepare strips auth for MQTT/Kafka (worked around in views::stream::open_session, CLI/other callers of Engine::connect still affected).

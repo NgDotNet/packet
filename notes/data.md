@@ -1,0 +1,2 @@
+- deps added (rusqlite, calamine, tokio-postgres, mysql_async); src/{files,sqlite,postgres,mysql,export,guard,value}.rs written; next: tests
+- DONE: 14 tests pass, clippy clean for data; Postgres/MySQL not run against a real server

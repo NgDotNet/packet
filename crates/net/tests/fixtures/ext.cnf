@@ -1,0 +1,14 @@
+[srv]
+subjectAltName=DNS:localhost,IP:127.0.0.1
+extendedKeyUsage=serverAuth
+basicConstraints=CA:FALSE
+[cli]
+extendedKeyUsage=clientAuth
+basicConstraints=CA:FALSE
+[ca]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+[req]
+distinguished_name=dn
+[dn]

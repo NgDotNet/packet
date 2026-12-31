@@ -1,0 +1,3 @@
+{"id":"c1","name":"Legacy","order":["r2"],"folders":[{"id":"f1","name":"Sub","order":["r1"]}],
+ "requests":[{"id":"r1","name":"In folder","method":"POST","url":"http://x.test/a?q=1","headers":"Content-Type: application/x-www-form-urlencoded\n//X-Off: 1\n","dataMode":"urlencoded","data":[{"key":"a","value":"1"}],"tests":"tests['ok']=true;"},
+ {"id":"r2","name":"Root","method":"GET","url":"http://x.test/","currentHelper":"basicAuth","helperAttributes":{"username":"u","password":"p"}}]}

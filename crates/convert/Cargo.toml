@@ -1,0 +1,30 @@
+[package]
+name = "packet-convert"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+packet-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+parking_lot.workspace = true
+base64.workspace = true
+regex.workspace = true
+url.workspace = true
+serde_yaml_ng.workspace = true
+quick-xml.workspace = true
+percent-encoding.workspace = true
+graphql-parser.workspace = true
+jsonschema.workspace = true
+handlebars.workspace = true
+jsonpath-rust.workspace = true
+zip.workspace = true
+prost-reflect.workspace = true
+protox.workspace = true

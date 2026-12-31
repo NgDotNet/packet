@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<!DOCTYPE definitions [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:t="urn:calc" targetNamespace="urn:calc">
+  <wsdl:types><xs:schema targetNamespace="urn:calc">
+    <xs:element name="Add"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:element name="b" type="xs:int"/></xs:sequence></xs:complexType></xs:element>
+  </xs:schema></wsdl:types>
+  <wsdl:message name="AddIn"><wsdl:part name="p" element="t:Add"/></wsdl:message>
+  <wsdl:portType name="Calc"><wsdl:operation name="Add"><wsdl:documentation>Adds &xxe;</wsdl:documentation><wsdl:input message="t:AddIn"/></wsdl:operation></wsdl:portType>
+  <wsdl:binding name="CalcSoap" type="t:Calc"><soap:binding transport="http://schemas.xmlsoap.org/soap/http"/><wsdl:operation name="Add"><soap:operation soapAction="urn:calc/Add"/></wsdl:operation></wsdl:binding>
+  <wsdl:service name="CalcService"><wsdl:port name="CalcPort" binding="t:CalcSoap"><soap:address location="http://calc.test/soap"/></wsdl:port></wsdl:service>
+</wsdl:definitions>
