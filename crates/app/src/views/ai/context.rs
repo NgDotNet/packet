@@ -1,7 +1,7 @@
 //! What leaves the machine: redaction of attached context and previews of tool calls.
 use crate::{state::AppState, views::git::unified};
 use packet_core::{store::Workspace, *};
-use packet_engine::{agent::Edit, tools};
+use packet_engine::{agent::Edit, scrub::{self, mask, sensitive}, tools};
 use serde_json::Value;
 
 const MASK: &str = "[redacted]";
@@ -14,28 +14,6 @@ pub fn redact(text: &str, known: &[String]) -> String {
     out
 }
 
-fn sensitive(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["password", "secret", "token", "authorization", "cookie", "api-key", "api_key", "apikey", "accesskey", "private"].iter().any(|k| n.contains(k)) && !n.ends_with("_url") && !n.ends_with("_name")
-}
-
-/// Masks literal credentials by field name; `{{variable}}` references stay.
-fn mask(v: &mut Value) {
-    match v {
-        Value::Object(o) => {
-            let row = o.get("key").and_then(Value::as_str).is_some_and(sensitive) || o.get("type").and_then(Value::as_str) == Some("apikey");
-            for (k, x) in o.iter_mut() {
-                match x {
-                    Value::String(s) if (sensitive(k) || (row && (k == "value" || k == "initial"))) && !s.is_empty() && !s.contains("{{") => *s = MASK.into(),
-                    _ => mask(x),
-                }
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(mask),
-        _ => {}
-    }
-}
-
 pub fn request_json(r: &Request) -> String {
     let mut r = r.clone();
     r.examples.clear();
@@ -46,8 +24,8 @@ pub fn request_json(r: &Request) -> String {
 
 pub fn response_text(r: &Response, known: &[String]) -> String {
     let headers = r.headers.iter().map(|h| format!("{}: {}", h.key, if sensitive(&h.key) { MASK } else { &h.value })).collect::<Vec<_>>().join("\n");
-    let body: String = r.text().chars().take(12_000).collect();
-    let body = match serde_json::from_str::<Value>(&body) { Ok(mut v) => { mask(&mut v); v.to_string() } Err(_) => body };
+    // Masked before clipping: a cut body is no longer valid JSON, and a cut secret is no longer recognised.
+    let body: String = redact(&scrub::body(r.text()), known).chars().take(12_000).collect();
     redact(&format!("{} {} in {:.0} ms\n{headers}\n\n{body}", r.status, r.reason, r.timings.total_ms), known)
 }
 
@@ -126,4 +104,16 @@ pub fn traffic_facts(app: &AppState, tool: &str, args: &Value, known: &[String])
         _ => facts.push(("Arguments".into(), redact(&args.to_string(), known))),
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_response_bodies_are_masked_before_they_are_cut() {
+        let body = serde_json::json!({"access_token": "issued-value-1", "user": "ada", "zz": "x".repeat(20_000)}).to_string();
+        let text = response_text(&Response { status: 200, body: body.into_bytes(), ..Default::default() }, &[]);
+        assert!(!text.contains("issued-value-1") && text.contains("ada") && text.len() < 13_000, "{}", &text[..200]);
+    }
 }

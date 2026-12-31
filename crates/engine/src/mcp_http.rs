@@ -175,9 +175,12 @@ impl State {
                 if let Some(c) = self.ws.collections.iter().find(|c| c.find(&l.request.id).is_some()) { scopes.collection = vars::to_map(&c.variables); }
                 let info = Info { request_name: l.request.name.clone(), request_id: l.request.id.clone(), iteration_count: 1, location: l.path.clone(), ..Default::default() };
                 let r = self.engine.send(l, scopes, info, self.ws.clone(), cancel).await;
+                // The API's answer is the tool's result, but the user's own secrets must not travel with it.
+                let mut scrubber = crate::scrub::Scrubber::new(&self.engine, &self.ws);
+                scrubber.add_result(&r);
                 match r.response {
-                    Some(x) => Ok(json!({"status": x.status, "content_type": x.header("content-type"), "body": x.text().chars().take(100_000).collect::<String>()}).to_string()),
-                    None => anyhow::bail!(r.error.unwrap_or_else(|| "request was skipped".into())),
+                    Some(x) => Ok(json!({"status": x.status, "content_type": x.header("content-type"), "body": scrubber.known(&x.text()).chars().take(100_000).collect::<String>()}).to_string()),
+                    None => anyhow::bail!(scrubber.text(&r.error.unwrap_or_else(|| "request was skipped".into()))),
                 }
             }
             Kind::User(t) => match &t.implementation {
