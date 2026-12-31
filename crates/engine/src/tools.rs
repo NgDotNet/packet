@@ -154,7 +154,9 @@ async fn run_tool(e: &Engine, ws: &mut Workspace, name: &str, a: &Value, cancel:
         "read_request" => {
             let (c, id) = find_request(ws, arg(a, "id")?)?;
             let mut l = c.locate(&id).ok_or_else(|| anyhow::anyhow!("request disappeared"))?;
-            for x in &mut l.request.examples { x.body = clip(std::mem::take(&mut x.body), 2000); }
+            // Scrubbed before clipping: a cut could leave part of a secret unrecognised.
+            let scrubber = Scrubber::new(e, ws);
+            for x in &mut l.request.examples { x.body = clip(scrubber.text(&scrub::body(std::mem::take(&mut x.body))), 2000); }
             let mut v = json!({"collection": c.id, "request": l.request, "effective_auth": l.auth});
             mask(&mut v);
             v
@@ -210,8 +212,12 @@ async fn run_tool(e: &Engine, ws: &mut Workspace, name: &str, a: &Value, cancel:
             let l = c.locate(&id).ok_or_else(|| anyhow::anyhow!("request disappeared"))?;
             let info = packet_script::Info { request_name: l.request.name.clone(), request_id: id, iteration_count: 1, location: l.path.clone(), ..Default::default() };
             let r = e.send(l, scopes_for(&run_ws, Some(c)), info, run_ws.clone(), cancel).await;
-            let response = r.response.as_ref().map(|x| json!({"status": x.status, "reason": x.reason, "headers": x.headers.iter().map(|h| json!({"key": h.key, "value": h.value})).collect::<Vec<_>>(), "time_ms": x.timings.total_ms, "body": clip(scrub::body(x.text()), 20_000)}));
-            json!({"response": response, "error": r.error, "tests": r.tests})
+            let mut scrubber = Scrubber::new(e, &run_ws);
+            scrubber.add_result(&r);
+            let response = r.response.as_ref().map(|x| json!({"status": x.status, "reason": x.reason, "headers": x.headers.iter().map(|h| json!({"key": h.key, "value": h.value})).collect::<Vec<_>>(), "time_ms": x.timings.total_ms, "body": clip(scrubber.text(&scrub::body(x.text())), 20_000)}));
+            let mut v = json!({"response": response, "error": r.error, "tests": r.tests});
+            scrubber.value(&mut v);
+            v
         }
         "run_collection" => {
             let run_ws = Arc::new(with_env(ws, a)?);

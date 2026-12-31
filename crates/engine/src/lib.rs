@@ -16,7 +16,7 @@ pub mod perf;
 mod prepare;
 mod report;
 pub mod runner;
-mod scrub;
+pub mod scrub;
 mod datasets;
 mod send;
 mod server;

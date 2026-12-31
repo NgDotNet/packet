@@ -105,6 +105,7 @@ fn history(entries: &[Entry]) -> Vec<Turn> {
 pub fn send(app: &mut AppState, label: String, sent: String) {
     if app.ai.busy() || sent.trim().is_empty() { return; }
     let sent = context::redact(&sent, &crate::views::git::known_secrets(app));
+    let sent = packet_engine::scrub::Scrubber::new(&app.engine, &app.ws).text(&sent);
     if app.settings.ai_model.trim().is_empty() { return app.toasts.error("Enter a model name first"); }
     app.ai.entries.push(Entry::User { label, sent: sent.clone() });
     app.ai.generation += 1;
