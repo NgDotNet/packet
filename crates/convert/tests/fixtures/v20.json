@@ -1,0 +1,3 @@
+{"info":{"name":"Two","schema":"https://schema.getpostman.com/json/collection/v2.0.0/collection.json"},
+ "auth":{"type":"bearer","bearer":{"token":"{{t}}"}},
+ "item":[{"name":"r","request":{"method":"GET","url":"https://x.test/:id?a=1","header":[]}},{"name":"s","request":"https://x.test/s"}]}

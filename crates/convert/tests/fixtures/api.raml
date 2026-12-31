@@ -1,0 +1,28 @@
+#%RAML 1.0
+title: Books
+version: v2
+baseUri: https://books.test/{version}
+types:
+  Book:
+    properties:
+      title: string
+      year?: integer
+traits:
+  paged: {}
+/books:
+  get:
+    queryParameters:
+      page?: integer
+    responses:
+      200:
+        body:
+          application/json:
+            type: Book[]
+  post:
+    body:
+      application/json:
+        type: Book
+  /{id}:
+    uriParameters:
+      id: string
+    delete:
