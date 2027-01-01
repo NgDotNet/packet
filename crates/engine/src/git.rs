@@ -12,6 +12,8 @@ async fn exec(d: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
         // Keeps a hostile remote URL (ext::, fd::) from running commands.
         .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
         .env("GIT_EDITOR", "true")
+        // Reads such as status must not hold index.lock, or an add or commit at the same moment fails.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
