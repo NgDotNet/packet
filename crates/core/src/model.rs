@@ -145,7 +145,7 @@ pub struct Request {
     pub url: String,
     pub params: Vec<KeyValue>, pub path_vars: Vec<KeyValue>, pub headers: Vec<KeyValue>, pub body: Body, pub auth: Auth,
     pub scripts: Scripts, pub settings: RequestSettings, pub docs: String, pub examples: Vec<Example>,
-    /// Protocol-specific options, dotted keys (e.g. `reconnect.attempts`, `mqtt.will.topic`, `grpc.server_name`). See notes/CONTRACT_NOTES.md.
+    /// Protocol-specific options, dotted keys (e.g. `reconnect.attempts`, `mqtt.will.topic`, `grpc.server_name`). See docs/PROTOCOL_OPTIONS.md.
     pub options: IndexMap<String, String>,
 }
 impl Default for Request { fn default() -> Self { Self {
