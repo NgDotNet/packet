@@ -38,8 +38,9 @@ cargo run -p packet -- --screenshot out.png --demo response --theme dark --size 
 3. Add or update tests for changed behaviour, and run `cargo test --workspace`.
 4. Match the style of the code around your change. Do not reformat whole files.
 5. Include a screenshot for visible interface changes.
+6. Start the pull request title with a [conventional type](https://www.conventionalcommits.org), such as `feat: add X` or `fix: correct Y`. `feat` and `fix` appear in the changelog; `docs`, `ci`, `test`, `refactor` and `chore` do not. Add `!` for a breaking change, as in `feat!: remove Z`.
 
-CI runs the tests on macOS, Windows and Linux. Leave the version number alone: changing it on `main` prepares a [release](docs/RELEASING.md).
+CI runs the tests on macOS, Windows and Linux. Leave the version number and `CHANGELOG.md` alone: they are updated by the [release process](docs/RELEASING.md).
 
 ## Ground rules
 
