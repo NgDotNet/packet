@@ -2,6 +2,7 @@
 name = "packet"
 version.workspace = true
 edition.workspace = true
+description = "Offline API client"
 
 [lints]
 workspace = true
@@ -48,3 +49,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
+
+# Icon and version details of the Windows executable.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"

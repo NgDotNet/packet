@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Packet
+Comment=Offline API client
+Exec=packet
+Icon=dev.packet.app
+Terminal=false
+Categories=Development;
+StartupWMClass=dev.packet.app

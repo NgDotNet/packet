@@ -2,6 +2,7 @@
 name = "packet-cli"
 version.workspace = true
 edition.workspace = true
+description = "Packet command line"
 
 [lints]
 workspace = true
@@ -26,3 +27,7 @@ tokio-util.workspace = true
 [[bin]]
 name = "packet-cli"
 path = "src/main.rs"
+
+# Icon and version details of the Windows executable.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"

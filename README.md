@@ -19,7 +19,9 @@ Packet is a local-first API client and API testing tool for developers who want 
 
 ## Quick start
 
-You need a recent stable [Rust toolchain](https://rustup.rs).
+Installers for macOS, Windows and Linux appear on the [releases page](https://github.com/NgDotNet/packet/releases) once a version is published.
+
+To build from source you need a recent stable [Rust toolchain](https://rustup.rs). On Linux, also install `pkg-config` and `libfontconfig1-dev`.
 
 ```sh
 cargo run --release -p packet                  # desktop app
@@ -114,6 +116,8 @@ Team workspaces, a visual flow builder, a built-in terminal and auto-update. HTM
 ```sh
 cargo test --workspace
 ```
+
+To publish a version, see [Releasing Packet](docs/RELEASING.md).
 
 | Crate | Purpose |
 |---|---|
