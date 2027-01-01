@@ -5134,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "packet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5178,7 +5178,7 @@ dependencies = [
 
 [[package]]
 name = "packet-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5200,7 +5200,7 @@ dependencies = [
 
 [[package]]
 name = "packet-convert"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "packet-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5251,7 +5251,7 @@ dependencies = [
 
 [[package]]
 name = "packet-data"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5277,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "packet-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5315,7 +5315,7 @@ dependencies = [
 
 [[package]]
 name = "packet-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -5363,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "packet-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5406,7 +5406,7 @@ dependencies = [
 
 [[package]]
 name = "packet-script"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
