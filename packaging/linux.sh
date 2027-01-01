@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a .deb and a .tar.gz of the app and CLI in dist/.
+# Builds a .deb and a .tar.xz of the app and CLI in dist/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(packaging/version.sh)
@@ -16,7 +16,7 @@ for r in "$root/usr" "$tree"; do
   install -Dm644 packaging/packet.desktop "$r/share/applications/dev.packet.app.desktop"
   install -Dm644 crates/app/assets/icon.png "$r/share/icons/hicolor/512x512/apps/dev.packet.app.png"
 done
-tar -czf "dist/packet-$version-linux-$arch.tar.gz" -C "$work" "$(basename "$tree")"
+XZ_OPT=-9 tar -cJf "dist/packet-$version-linux-$arch.tar.xz" -C "$work" "$(basename "$tree")"
 
 # Window-system and graphics libraries are loaded at run time, so dpkg-shlibdeps cannot see them.
 mkdir -p "$root/DEBIAN"
@@ -33,4 +33,4 @@ Recommends: mesa-vulkan-drivers, xdg-desktop-portal, xdg-utils
 Description: Offline API client
  Test REST, GraphQL, gRPC, WebSocket, MQTT and more from one native app.
 EOF
-dpkg-deb --root-owner-group --build "$root" "dist/packet_${version}_$deb.deb"
+dpkg-deb -Zxz -z9 --root-owner-group --build "$root" "dist/packet_${version}_$deb.deb"

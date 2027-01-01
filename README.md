@@ -4,7 +4,7 @@
 
 ![Packet API client: sending a REST request in dark mode](docs/images/hero.png)
 
-Packet is a local-first API client and API testing tool for developers who want their requests, tests and secrets to stay on their own machine. It is a native Rust app, not a browser in a window: about 60 MB, with nothing to sign in to.
+Packet is a local-first API client and API testing tool for developers who want their requests, tests and secrets to stay on their own machine. It is a native Rust app, not a browser in a window: about 32 MB, with nothing to sign in to.
 
 [Features](#features) · [Quick start](#quick-start) · [Import your collections](#switching-from-postman-insomnia-or-bruno) · [Command line](#api-testing-from-the-command-line) · [FAQ](#faq)
 

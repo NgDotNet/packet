@@ -18,6 +18,9 @@ UninstallDisplayIcon={app}\packet.exe
 OutputDir=..\dist
 OutputBaseFilename=Packet-{#Version}-windows-x64-setup
 WizardStyle=modern
+; The app and CLI share most of their code; a window over both files stores it once.
+Compression=lzma2/ultra64
+SolidCompression=yes
 
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
