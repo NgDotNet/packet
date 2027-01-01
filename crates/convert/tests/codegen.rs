@@ -28,10 +28,16 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// Whether a tool really works: on Windows, `bash` may be a WSL launcher without a Linux system behind it.
+fn usable(tool: &str) -> bool {
+    // gofmt has no --version flag and always exits with an error for it.
+    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success() || tool == "gofmt")
+}
+
 /// Runs a checker over every request for one target; skipped when the tool is absent.
 fn check(target: &str, file: &str, tool: &str, args: &[&str]) {
-    if Command::new(tool).arg("--version").output().is_err() {
-        eprintln!("skipping {target}: {tool} not installed");
+    if !usable(tool) {
+        eprintln!("skipping {target}: {tool} not available");
         return;
     }
     let d = dir(target);
@@ -146,7 +152,8 @@ fn snippets_send_exactly_what_was_asked() {
     ];
     let runners = [("curl", "bash"), ("python-http-client", "python3"), ("nodejs-native", "node"), ("ruby-nethttp", "ruby")];
     for (target, tool) in runners {
-        if Command::new(tool).arg("--version").output().is_err() {
+        if !usable(tool) {
+            eprintln!("skipping {target}: {tool} not available");
             continue;
         }
         for body in &bodies {

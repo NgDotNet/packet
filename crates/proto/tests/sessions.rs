@@ -642,6 +642,16 @@ async fn websocket_reconnects_until_attempts_run_out() {
     assert_eq!(closed(&mut s).await, "cancelled while reconnecting");
 }
 
+/// Windows takes about two seconds to refuse a connection, so there a short timeout ends first.
+#[tokio::test]
+async fn kafka_timeout_names_kafka() {
+    let (l, port) = listen().await;
+    tokio::spawn(async move { let _held = l.accept().await; std::future::pending::<()>().await });
+    let protocol = Protocol::Kafka { brokers: format!("127.0.0.1:{port}"), topic: "t".into(), group: String::new(), key: String::new(), message: String::new(), partition: None };
+    let s = start(String::new(), protocol, |r| options(r, &[("handshake_timeout_ms", "100")]));
+    fails_with(s, "cannot reach Kafka: timed out after 100 ms").await;
+}
+
 #[tokio::test]
 async fn handshake_timeout_and_message_limit() {
     // Accepts and then says nothing.

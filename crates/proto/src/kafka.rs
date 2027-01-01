@@ -224,7 +224,7 @@ pub async fn run(mut ctx: Ctx) -> anyhow::Result<()> {
     if let Some(s) = cfg.sasl.clone() { builder = builder.sasl_config(sasl_config(s)); }
 
     let client = tokio::select! {
-        r = common::with_timeout(Some(deadline), builder.build()) => r?.map_err(|e| anyhow!("cannot reach Kafka: {e}"))?,
+        r = common::with_timeout(Some(deadline), builder.build()) => r.and_then(|r| Ok(r?)).map_err(|e| anyhow!("cannot reach Kafka: {e}"))?,
         _ = closed_by_user(&mut ctx.cmd) => { ctx.closed("cancelled while connecting"); return Ok(()) }
     };
     ctx.connected(format!("{} ({})", cfg.brokers.join(","), if cfg.tls { "TLS" } else { "plaintext" }));
