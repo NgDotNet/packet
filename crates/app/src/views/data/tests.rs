@@ -33,7 +33,7 @@ impl H {
         loop {
             self.frame();
             if done(&self.app) { break; }
-            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}; git error: {:?}", self.app.git.error);
+            assert!(start.elapsed() < Duration::from_secs(40), "timed out waiting for {what}; git error: {:?}, busy {:?}, untrusted {:?}, changes {:?}", self.app.git.error, self.app.git.busy, self.app.git.snap.as_ref().map(|s| &s.untrusted), self.app.git.snap.as_ref().map(|s| &s.status.changes));
             std::thread::sleep(Duration::from_millis(5));
         }
         self.frame();

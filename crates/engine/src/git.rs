@@ -21,7 +21,7 @@ pub use stash::{Stash, stash_apply, stash_drop, stash_list, stash_push, stash_sh
 #[derive(Clone, Debug, Default)] pub struct Status { pub branch: String, pub ahead: u32, pub behind: u32, pub changes: Vec<(String, String)> }
 #[derive(Clone, Debug)] pub struct Commit { pub hash: String, pub author: String, pub date: String, pub subject: String }
 
-const VERBS: [&str; 16] = ["init", "add", "commit", "branch", "checkout", "pull", "push", "diff", "log", "stash", "remote", "status", "fetch", "tag", "show", "restore"];
+const VERBS: [&str; 18] = ["ls-files", "ls-tree", "init", "add", "commit", "branch", "checkout", "pull", "push", "diff", "log", "stash", "remote", "status", "fetch", "tag", "show", "restore"];
 const LOCAL: Duration = Duration::from_secs(120);
 const NETWORK: Duration = Duration::from_secs(600);
 

@@ -18,11 +18,13 @@ impl Temp {
 impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
 /// Every file below `root` with its content.
+/// The same text on every system.
+fn slashed(p: &Path) -> String { p.to_string_lossy().replace('\\', "/") }
 fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     fn go(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             if e.path().is_dir() { go(root, &e.path(), out); }
-            else { out.insert(e.path().strip_prefix(root).unwrap().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()); }
+            else { out.insert(slashed(e.path().strip_prefix(root).unwrap()), std::fs::read(e.path()).unwrap()); }
         }
     }
     let mut out = BTreeMap::new();
@@ -326,7 +328,7 @@ fn awkward() -> Collection {
     let mut loaded = w.collections[0].clone();
     assert_eq!(loaded.items.iter().map(Item::name).collect::<Vec<_>>(), ["b", "f"]);
     loaded.items.swap(0, 1);
-    let mut paths: Vec<String> = s.problems().iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
+    let mut paths: Vec<String> = s.problems().iter().map(|p| slashed(&p.path)).collect();
     paths.sort();
     assert_eq!(paths, ["collections/api/a.yaml", "collections/api/f/folder.yaml", "collections/api/half.yaml"]);
     assert_eq!(s.external_changes(), vec![]);
@@ -363,7 +365,7 @@ fn awkward() -> Collection {
     t.write("environments/dev-2.yaml", "id: e\nname: Dev copy\n");
     let (s, w) = t.open();
     assert_eq!((w.collections.len(), w.collections[0].name.as_str(), w.environments.len()), (1, "Hand", 1));
-    let problems: Vec<String> = s.problems().iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
+    let problems: Vec<String> = s.problems().iter().map(|p| slashed(&p.path)).collect();
     assert_eq!(problems, ["collections/hand-2/collection.yaml", "environments/dev-2.yaml"]);
     assert_eq!(s.external_changes(), vec![]);
     let before = tree(&t.0);
@@ -587,7 +589,7 @@ fn old_workspace(t: &Temp) -> (Collection, Environment) {
     assert!(rx.recv_timeout(quiet).is_err());
     t.write("collections/api/c.yaml", "id: c\nname: C\n");
     let changes = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("no notification");
-    assert_eq!(changes.iter().map(|c| (c.path.to_string_lossy().into_owned(), c.kind)).collect::<Vec<_>>(), [("collections/api/c.yaml".to_owned(), ChangeKind::Added)]);
+    assert_eq!(changes.iter().map(|c| (slashed(&c.path), c.kind)).collect::<Vec<_>>(), [("collections/api/c.yaml".to_owned(), ChangeKind::Added)]);
     drop(watch);
 }
 
@@ -680,7 +682,7 @@ fn old_workspace(t: &Temp) -> (Collection, Environment) {
     let children: Vec<std::process::Child> = (0..4).map(|_| {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "store::tests::concurrent_open_child", "--nocapture"])
-            .env("PK_CONCURRENT_ROOT", &t.0).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+            .env("PK_CONCURRENT_ROOT", &t.0).env("PACKET_HOME", Store::app_dir()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
     }).collect();
     std::thread::scope(|scope| {
         for _ in 0..8 {
