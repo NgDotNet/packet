@@ -8,9 +8,9 @@ Nothing is released when the version already has a tag. Changing `Cargo.toml` ag
 
 | Platform | Files |
 |---|---|
-| macOS 11+ | universal `.dmg`; CLI as `.tar.gz` |
+| macOS 11+ | a `.dmg` each for Apple Silicon and Intel; CLI as `.tar.xz` |
 | Windows x64 | installer and portable `.zip`, both with the CLI |
-| Linux x64 and arm64 (glibc 2.35+) | `.deb` and `.tar.gz`, both with the CLI |
+| Linux x64 and arm64 (glibc 2.35+) | `.deb` and `.tar.xz`, both with the CLI |
 
 `SHA256SUMS.txt` lists the checksums.
 

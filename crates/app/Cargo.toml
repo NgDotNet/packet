@@ -21,7 +21,8 @@ eframe = "0.38.1"
 egui_commonmark = "0.27.0"
 egui_extras = "0.38.1"
 egui_plot = "0.39.0"
-image = "0.25.10"
+# Only the formats the response preview shows; the defaults add an AV1 encoder and more.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 parking_lot = "0.13.0"
 rfd = "0.18.0"
 serde_json = "1.0.158"

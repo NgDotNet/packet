@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Builds dist/Packet-<version>-macos-<arch>.dmg and the CLI archive.
-# TARGETS: space-separated Rust targets; two of them make a universal build.
+# TARGETS: space-separated Rust targets, by default this Mac's own; two of them make a universal build.
 # Signs with a Developer ID and notarizes when the APPLE_* variables are set; otherwise signs ad hoc.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=11.0
 version=$(packaging/version.sh)
-read -ra targets <<< "${TARGETS:-aarch64-apple-darwin x86_64-apple-darwin}"
-arch=${targets[0]%%-*}; [ ${#targets[@]} -gt 1 ] && arch=universal
+host=$(uname -m)
+read -ra targets <<< "${TARGETS:-${host/arm64/aarch64}-apple-darwin}"
+case "${targets[*]}" in
+  *" "*) arch=universal ;;
+  aarch64-*) arch=apple-silicon ;;
+  *) arch=intel ;;
+esac
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 app=$work/dmg/Packet.app
 mkdir -p dist "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -44,7 +49,7 @@ codesign --verify --strict --verbose=2 "$app"
 
 ln -s /Applications "$work/dmg/Applications"
 dmg=dist/Packet-$version-macos-$arch.dmg
-hdiutil create -volname Packet -srcfolder "$work/dmg" -format UDZO -ov "$dmg"
+hdiutil create -volname Packet -srcfolder "$work/dmg" -format ULMO -ov "$dmg"
 if [ "$identity" != - ]; then
   codesign --force --timestamp -s "$identity" "$dmg"
   notary=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait)
@@ -53,5 +58,6 @@ if [ "$identity" != - ]; then
   ditto -c -k "$work/packet-cli" "$work/cli.zip"
   xcrun notarytool submit "$work/cli.zip" "${notary[@]}"
 fi
-tar -czf "dist/packet-cli-$version-macos-$arch.tar.gz" -C "$work" packet-cli
-"$work/packet-cli" --help > /dev/null
+tar -cJf "dist/packet-cli-$version-macos-$arch.tar.xz" --options xz:compression-level=9 -C "$work" packet-cli
+# An Intel build only runs here on an Intel Mac or with Rosetta.
+if [ "$arch" != intel ] || arch -x86_64 /usr/bin/true 2> /dev/null; then "$work/packet-cli" --help > /dev/null; fi

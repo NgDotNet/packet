@@ -47,7 +47,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos, os: macos-latest }
+          - { name: macos-apple-silicon, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: macos-intel, os: macos-latest, target: x86_64-apple-darwin }
           - { name: windows, os: windows-latest }
           # The oldest supported Ubuntu, so the binaries also run on newer systems.
           - { name: linux-x64, os: ubuntu-22.04 }
@@ -61,13 +62,14 @@ jobs:
       - name: Package for macOS
         if: runner.os == 'macOS'
         env:
+          TARGETS: ${{ matrix.target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add "$TARGETS"
           packaging/macos.sh
       - name: Package for Windows
         if: runner.os == 'Windows'
