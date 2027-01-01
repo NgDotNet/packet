@@ -1,14 +1,10 @@
 # Releasing Packet
 
-1. Set the new `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and commit both.
-2. Tag that commit and push it:
-   ```sh
-   git tag v0.2.0
-   git push origin main v0.2.0
-   ```
-3. The **Release** workflow tests on macOS, Windows and Linux, builds the packages and creates a **draft** release. Check the files, then publish the draft on GitHub.
+1. Set the new `version` under `[workspace.package]` in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
+2. Commit both files and push or merge them to `main`.
+3. The **Release** workflow tests on macOS, Windows and Linux, builds the packages and creates a **draft** release. Check the files, then publish the draft on GitHub. Publishing creates the tag, so do not push one yourself.
 
-The tag must match the version in `Cargo.toml`, or the workflow stops. To try the packaging without a release, run the workflow by hand from the Actions tab and download the artifacts.
+Nothing is released when the version already has a tag. Changing `Cargo.toml` again before publishing updates the draft; for other late fixes, use a new version. To try the packaging without a release, run the workflow by hand from the Actions tab and download the artifacts.
 
 | Platform | Files |
 |---|---|

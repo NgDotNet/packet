@@ -1,32 +1,46 @@
-# Push a tag such as v0.2.0 to build every platform and prepare a draft release.
-# Run it by hand to build the packages without releasing anything.
+# A new version in Cargo.toml on main builds every platform and prepares a draft release.
+# Publishing the draft creates the tag. Run it by hand to build the packages without releasing anything.
 name: Release
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+    paths: [Cargo.toml]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: release-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 env:
   CARGO_TERM_COLOR: always
 jobs:
   version:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tag must match the version in Cargo.toml
-        if: github.ref_type == 'tag'
+      - name: Release only a version that has no tag yet
+        id: version
         run: |
           version=$(packaging/version.sh)
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"; exit 1; }
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::unexpected version '$version' in Cargo.toml"; exit 1; }
+          existing=$(git ls-remote --tags origin "refs/tags/v$version")
+          release=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -z "$existing" ]; then release=true; fi
+          echo "version $version, tag: ${existing:-none}, release: $release"
+          { echo "tag=v$version"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
   test:
     needs: version
+    if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ci.yml
   build:
     name: Build (${{ matrix.name }})
     needs: version
+    if: needs.version.outputs.release == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -71,8 +85,8 @@ jobs:
           if-no-files-found: error
   release:
     name: Draft release
-    if: github.ref_type == 'tag'
-    needs: [test, build]
+    if: needs.version.outputs.release == 'true'
+    needs: [version, test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -82,10 +96,19 @@ jobs:
           pattern: packet-*
           path: dist
           merge-multiple: true
-      - name: Create draft
+      - name: Create or update draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --generate-notes --title "Packet ${GITHUB_REF_NAME#v}"
+          draft=$(gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.tagName == \"$TAG\") | .isDraft")
+          case "$draft" in
+            '') gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" --generate-notes --title "Packet ${TAG#v}" ;;
+            true)
+              # The version was pushed again before the draft was published.
+              gh release upload "$TAG" dist/* --clobber
+              gh release edit "$TAG" --draft --target "$GITHUB_SHA" ;;
+            *) echo "::error::$TAG is already published"; exit 1 ;;
+          esac
