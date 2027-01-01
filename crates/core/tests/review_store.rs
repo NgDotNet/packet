@@ -68,6 +68,7 @@ fn plain_backup_holds_no_secrets() {
     assert!(leaked.is_empty(), "{leaked:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn history_symlink_is_followed() {
     let root = tmp("hist");
@@ -80,6 +81,7 @@ fn history_symlink_is_followed() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "export A=1\n", "appended through the link");
 }
 
+#[cfg(unix)]
 #[test]
 fn dotenv_symlink_is_followed() {
     let root = tmp("envlink");
