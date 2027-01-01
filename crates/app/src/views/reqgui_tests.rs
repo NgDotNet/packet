@@ -53,7 +53,15 @@ impl Harness {
     }
 }
 
-/// Answers each connection with `body` and returns the request heads seen.
+/// Whether `request` holds the whole head and the `Content-Length` bytes after it.
+fn complete(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request).to_ascii_lowercase();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+    body.len() >= length
+}
+
+/// Answers each connection with `body` and returns the requests seen.
 fn server(count: usize, body: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -61,7 +69,8 @@ fn server(count: usize, body: &'static str) -> (String, std::thread::JoinHandle<
         let (mut s, _) = l.accept().unwrap();
         let mut buf = vec![0; 16384];
         let mut n = s.read(&mut buf).unwrap();
-        while !String::from_utf8_lossy(&buf[..n]).contains("\r\n\r\n") { n += s.read(&mut buf[n..]).unwrap(); }
+        // Closing with an unread body resets the connection, and the client may lose the answer.
+        while !complete(&buf[..n]) { n += s.read(&mut buf[n..]).unwrap(); }
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }).collect());
