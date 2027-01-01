@@ -3,7 +3,7 @@
 use super::{LOCAL, command, mask, spawn};
 use packet_core::store::{Store, write_atomic};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 /// Returned by every operation on a folder whose settings are not trusted.
 #[derive(Debug)]
@@ -25,6 +25,7 @@ struct Found {
     exact: Vec<u8>,
     /// `core.hooksPath` from the user's own settings.
     own_hooks_path: Option<String>,
+    nested: bool,
 }
 impl Found {
     fn add(&mut self, plain: String, exact: &[u8]) {
@@ -185,6 +186,7 @@ async fn inspect(d: &Path, depth: usize, found: &mut Found) -> anyhow::Result<()
     // git status also works inside nested repositories, with their settings.
     if let Some(index) = read(d, &["ls-files", "--stage", "-z"]).await? {
         for path in index.split('\0').filter(|l| l.starts_with("160000 ")).filter_map(|l| l.split_once('\t').map(|x| x.1)) {
+            found.nested = true;
             let nested = top.join(path);
             if !nested.join(".git").exists() { continue; }
             if depth >= 4 { found.add(format!("Repositories are nested too deeply to check ({path})"), path.as_bytes()); }
@@ -205,6 +207,29 @@ async fn look(d: &Path) -> Found {
     found
 }
 
+/// Folders found to run nothing. One page refresh runs dozens of git commands, and starting the
+/// programs that check each of them takes seconds on Windows.
+static CLEAN: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, (Instant, Vec<u8>)>>> = std::sync::LazyLock::new(Default::default);
+/// Only the user's own git settings can change without changing the signature.
+const REMEMBER: Duration = Duration::from_secs(10);
+
+/// Everything in a plain repository that a clean verdict rests on. `None` for any other kind of folder:
+/// those are looked at every time.
+fn signature(d: &Path) -> Option<Vec<u8>> {
+    let git = d.join(".git");
+    if !git.symlink_metadata().ok()?.is_dir() || git.join("commondir").exists() { return None; }
+    let mut h = Sha256::new();
+    for name in ["config", "config.worktree"] {
+        let data = std::fs::read(git.join(name)).unwrap_or_default();
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(&data);
+    }
+    for name in HOOKS { h.update([u8::from(runnable(&git.join("hooks").join(name)))]); }
+    // The index says which folders are nested repositories.
+    if let Ok(m) = std::fs::metadata(git.join("index")) { h.update(format!("{:?} {}", m.modified().ok(), m.len())); }
+    Some(h.finalize().to_vec())
+}
+
 fn record() -> PathBuf { Store::app_dir().join("git_trust.json") }
 fn trusted() -> BTreeMap<String, String> { std::fs::read(record()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
 fn folder(d: &Path) -> String { d.canonicalize().unwrap_or_else(|_| d.to_owned()).to_string_lossy().into_owned() }
@@ -218,7 +243,13 @@ pub async fn check_trust(d: &Path) -> Result<(), Untrusted> { gate(d).await.map(
 /// Like [`check_trust`], and gives the setting to add to the command: a folder nobody was asked about
 /// runs only the user's own hooks, even if one appears between this check and the command.
 pub(super) async fn gate(d: &Path) -> Result<Option<String>, Untrusted> {
+    let before = signature(d);
+    let clean = |s: &Vec<u8>| CLEAN.lock().get(d).is_some_and(|(at, seen)| at.elapsed() < REMEMBER && seen == s);
+    if before.as_ref().is_some_and(clean) { return Ok(Some(format!("core.hooksPath={OFF}"))); }
     let found = look(d).await;
+    if found.plain.is_empty() && !found.nested && found.own_hooks_path.is_none() && let Some(s) = before && signature(d).as_ref() == Some(&s) {
+        CLEAN.lock().insert(d.to_owned(), (Instant::now(), s));
+    }
     if found.plain.is_empty() { return Ok(Some(format!("core.hooksPath={}", found.own_hooks_path.as_deref().unwrap_or(OFF)))); }
     if trusted().get(&folder(d)) == Some(&found.hash()) { return Ok(None); }
     Err(Untrusted { commands: found.plain })

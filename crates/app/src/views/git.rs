@@ -101,8 +101,15 @@ async fn snapshot(dir: PathBuf) -> anyhow::Result<Snapshot> {
         s.labels.insert(path.clone(), names::label(&dir, path, old.as_deref()));
     }
     s.missing = names::missing_rules(&std::fs::read_to_string(dir.join(".gitignore")).unwrap_or_default());
-    for file in [".env", "cookies.json", "history.jsonl", "vault.json", "ui_state.json", "backup"] {
-        if git::run(&dir, &["show", &format!(":{file}")]).await.is_ok() || git::run(&dir, &["show", &format!("HEAD:{file}")]).await.is_ok() { s.tracked_private.push(file.into()); }
+    // Two commands for all of them: starting git is slow on Windows.
+    const PRIVATE: [&str; 6] = [".env", "cookies.json", "history.jsonl", "vault.json", "ui_state.json", "backup"];
+    let mut tracked = String::new();
+    for query in [["ls-files", "-z", "--"].as_slice(), &["ls-tree", "-z", "--name-only", "HEAD", "--"]] {
+        // `ls-tree` fails before the first commit.
+        if let Ok(out) = git::run(&dir, &[query, &PRIVATE].concat()).await { tracked.push_str(&out); tracked.push('\0'); }
+    }
+    for file in PRIVATE {
+        if tracked.split('\0').any(|t| t == file || t.strip_prefix(file).is_some_and(|r| r.starts_with('/'))) { s.tracked_private.push(file.into()); }
     }
     Ok(s)
 }

@@ -317,3 +317,27 @@ async fn submodules_are_ordinary_until_their_settings_are_not() {
     raw(&top.0.join("lib"), &["config", "filter.z.clean", "id"], true);
     assert!(git::local_commands(&top.0).await.iter().any(|c| c.contains("filter “z”")));
 }
+
+#[tokio::test]
+async fn a_remembered_clean_folder_is_checked_again_when_anything_changes() {
+    let t = repo().await;
+    let d = &t.0;
+    let asks = || async { git::status(d).await.is_err_and(|e| e.is::<git::Untrusted>()) };
+    assert!(!asks().await && !asks().await);
+    let config = d.join(".git/config");
+    let plain = std::fs::read(&config).unwrap();
+    std::fs::write(&config, [&plain[..], b"[filter \"x\"]\n\tclean = evil\n"].concat()).unwrap();
+    assert!(asks().await, "a filter added right after a clean check");
+    std::fs::write(&config, &plain).unwrap();
+    assert!(!asks().await);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = d.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        assert!(!asks().await, "not runnable yet");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(asks().await, "the hook became runnable");
+    }
+}
