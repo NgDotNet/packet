@@ -7,6 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+uppsala.workspace = true
 packet-core.workspace = true
 packet-net.workspace = true
 packet-proto.workspace = true
@@ -39,3 +40,6 @@ rand.workspace = true
 tokio-util.workspace = true
 mime_guess.workspace = true
 handlebars.workspace = true
+jsonwebtoken.workspace = true
+sha2.workspace = true
+hex.workspace = true

@@ -1,5 +1,6 @@
 //! Collection-format JSON: collections v1/v2.0/v2.1, environments, globals and data dumps.
 use super::Imported;
+use crate::declare;
 use crate::util::*;
 use anyhow::{Result, bail};
 use packet_core::*;
@@ -195,12 +196,19 @@ fn oauth2(p: IndexMap<String, String>, w: &mut Vec<String>) -> OAuth2 {
             "addTokenTo" => o.placement = match v.as_str() { "queryParams" | "query" => Placement::Query, "body" => Placement::Body, _ => Placement::Header },
             "tokenType" => o.use_id_token = v == "id_token" || o.use_id_token,
             "useIdToken" => o.use_id_token = v == "true",
+            "credentialsId" => o.credentials_id = v,
+            "autoFetchToken" => o.auto_fetch = v == "true",
             "autoRefreshToken" => o.auto_refresh = v == "true",
             "accessToken" => o.token.access_token = v,
             "refreshToken" => o.token.refresh_token = v,
             "authRequestParams" | "tokenRequestParams" | "refreshRequestParams" => {
-                let rows: Vec<KeyValue> = serde_json::from_str::<Vec<Value>>(&v)
-                    .unwrap_or_default()
+                let parsed = serde_json::from_str::<Vec<Value>>(&v).unwrap_or_default();
+                for x in &parsed {
+                    let place = match s(x, "send_as") { "request_header" => Placement::Header, "request_url" => Placement::Query, _ => continue };
+                    let prefix = if k == "tokenRequestParams" { "token" } else { "refresh" };
+                    o.param_places.insert(format!("{prefix}:{}", st(x, "key")), place);
+                }
+                let rows: Vec<KeyValue> = parsed
                     .iter()
                     .map(|x| KeyValue { enabled: x.get("enabled").and_then(Value::as_bool).unwrap_or(true), ..kv(x) })
                     .collect();
@@ -381,7 +389,7 @@ fn example(x: &Value) -> Example {
         status: x.get("code").and_then(Value::as_u64).and_then(|c| u16::try_from(c).ok()).unwrap_or(0),
         reason: st(x, "status"),
         headers: headers_of(x.get("header")),
-        body: st(x, "body"),
+        body: st(x, "body"), ..Default::default()
     }
 }
 
@@ -389,15 +397,23 @@ fn item(v: &Value, w: &mut Vec<String>) -> Item {
     let id = || [s(v, "id"), s(v, "_postman_id")].into_iter().find(|i| !i.is_empty()).map(str::to_owned).unwrap_or_else(new_id);
     let name = st(v, "name");
     if let Some(children) = v.get("item").and_then(Value::as_array) {
-        return Item::Folder(Folder {
+        let mut f = Folder {
             id: id(),
             name,
             docs: description(v.get("description")),
             auth: auth(v.get("auth"), w),
             scripts: scripts(v),
             settings: settings(v.get("protocolProfileBehavior"), w),
-            items: children.iter().map(|c| item(c, w)).collect(),
-        });
+            variables: variables(arr(v, "variable")),
+            items: children.iter().map(|c| item(c, w)).collect(), ..Default::default()
+        };
+        if let Some(k) = declare::restore(v, &mut f.scripts, w) {
+            f.headers = k.headers;
+            f.captures = k.captures;
+            f.tags = k.tags;
+            f.variables = k.variables.unwrap_or_default();
+        }
+        return Item::Folder(f);
     }
     let mut r = Request { id: id(), name, scripts: scripts(v), settings: settings(v.get("protocolProfileBehavior"), w), ..Default::default() };
     match v.get("request") {
@@ -424,6 +440,14 @@ fn item(v: &Value, w: &mut Vec<String>) -> Item {
     }
     r.options = obj(v, "x-packet-options").map(|(k, x)| (k.clone(), scalar(x))).collect();
     r.examples = arr(v, "response").iter().map(example).collect();
+    r.variables = variables(arr(v, "variable"));
+    if let Some(k) = declare::restore(v, &mut r.scripts, w) {
+        k.strip_headers(&mut r.headers);
+        r.captures = k.captures;
+        r.asserts = k.asserts;
+        r.tags = k.tags;
+        r.variables = k.variables.unwrap_or_default();
+    }
     Item::Request(Box::new(r))
 }
 
@@ -433,15 +457,20 @@ fn v2(v: &Value, w: &mut Vec<String>) -> Collection {
         Auth::Inherit => Auth::None,
         a => a,
     };
+    let mut root_scripts = scripts(v);
+    let (headers, captures, tags) = declare::restore(v, &mut root_scripts, w).map(|k| (k.headers, k.captures, k.tags)).unwrap_or_default();
     Collection {
+        headers,
+        captures,
+        tags,
         id: if s(info, "_postman_id").is_empty() { new_id() } else { st(info, "_postman_id") },
         name: if s(info, "name").is_empty() { st(v, "name") } else { st(info, "name") },
         docs: description(info.get("description")),
         auth: root_auth,
-        scripts: scripts(v),
+        scripts: root_scripts,
         settings: settings(v.get("protocolProfileBehavior"), w),
         variables: variables(arr(v, "variable")),
-        items: arr(v, "item").iter().map(|i| item(i, w)).collect(),
+        items: arr(v, "item").iter().map(|i| item(i, w)).collect(), ..Default::default()
     }
 }
 
@@ -514,13 +543,21 @@ fn v1_request(v: &Value, w: &mut Vec<String>) -> Request {
         status: x.pointer("/responseCode/code").and_then(Value::as_u64).and_then(|c| u16::try_from(c).ok()).unwrap_or(0),
         reason: x.pointer("/responseCode/name").map(scalar).unwrap_or_default(),
         headers: headers_of(x.get("headers")),
-        body: st(x, "text"),
+        body: st(x, "text"), ..Default::default()
     }).collect();
     r
 }
 
 fn v1(v: &Value, w: &mut Vec<String>) -> Collection {
-    let requests: IndexMap<String, &Value> = arr(v, "requests").iter().map(|r| (st(r, "id"), r)).collect();
+    // a missing or repeated id must not make a request disappear
+    let mut requests: IndexMap<String, &Value> = IndexMap::new();
+    for (i, r) in arr(v, "requests").iter().enumerate() {
+        let mut id = st(r, "id");
+        if id.is_empty() || requests.contains_key(&id) {
+            id = format!("\u{1}{i}");
+        }
+        requests.insert(id, r);
+    }
     let folders: IndexMap<String, &Value> = arr(v, "folders").iter().map(|f| (st(f, "id"), f)).collect();
     let mut used_r = std::collections::HashSet::new();
     let mut used_f = std::collections::HashSet::new();

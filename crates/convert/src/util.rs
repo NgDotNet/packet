@@ -1,10 +1,13 @@
 use anyhow::{Result, anyhow, bail};
 use packet_core::*;
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde_json::{Map, Value};
 
 pub const MAX_INPUT: usize = 64 << 20;
-const MAX_NODES: usize = 2_000_000;
+const MAX_YAML_BYTES: usize = 160 << 20;
+/// Rough cost of a value besides its text.
+const NODE_BYTES: usize = 64;
 
 /// Parses JSON, falling back to YAML. YAML keys are stringified.
 pub fn parse_doc(text: &str) -> Result<Value> {
@@ -22,44 +25,86 @@ pub fn parse_doc(text: &str) -> Result<Value> {
             if nesting_depth(t) > 128 {
                 bail!("document is nested too deeply");
             }
-            let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(t).map_err(|e| anyhow!("not valid JSON ({json_err}) or YAML ({e})"))?;
-            let mut budget = MAX_NODES;
-            yaml_to_json(y, &mut budget)
+            // Aliases are expanded while reading, so the budget is spent as values arrive, not afterwards.
+            let mut left = MAX_YAML_BYTES;
+            Budgeted(&mut left)
+                .deserialize(serde_yaml_ng::Deserializer::from_str(t))
+                .map_err(|e| anyhow!("not valid JSON ({json_err}) or YAML ({e})"))
         }
     }
 }
 
-fn yaml_to_json(v: serde_yaml_ng::Value, budget: &mut usize) -> Result<Value> {
-    use serde_yaml_ng::Value as Y;
-    *budget = budget.checked_sub(1).ok_or_else(|| anyhow!("document is too large"))?;
-    Ok(match v {
-        Y::Null => Value::Null,
-        Y::Bool(b) => Value::Bool(b),
-        Y::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.into()
-            } else if let Some(u) = n.as_u64() {
-                u.into()
-            } else {
-                n.as_f64().and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number)
-            }
+/// Builds a JSON value, charging every node and string against the remaining bytes.
+struct Budgeted<'a>(&'a mut usize);
+
+impl Budgeted<'_> {
+    fn charge<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+        *self.0 = self.0.checked_sub(bytes.saturating_add(NODE_BYTES)).ok_or_else(|| E::custom("document is too large once aliases are expanded"))?;
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Budgeted<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+macro_rules! plain {
+    ($($visit:ident: $t:ty),*) => { $(fn $visit<E: serde::de::Error>(mut self, v: $t) -> Result<Value, E> { self.charge(0)?; Ok(v.into()) })* };
+}
+
+impl<'de> Visitor<'de> for Budgeted<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a YAML value")
+    }
+    plain!(visit_bool: bool, visit_i64: i64, visit_u64: u64, visit_f64: f64);
+    fn visit_str<E: serde::de::Error>(mut self, v: &str) -> Result<Value, E> {
+        self.charge(v.len())?;
+        Ok(v.into())
+    }
+    fn visit_unit<E: serde::de::Error>(mut self) -> Result<Value, E> {
+        self.charge(0)?;
+        Ok(Value::Null)
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Value, E> {
+        self.visit_unit()
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        self.deserialize(d)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
+        self.charge(0)?;
+        let mut out = vec![];
+        while let Some(v) = seq.next_element_seed(Budgeted(self.0))? {
+            out.push(v);
         }
-        Y::String(s) => Value::String(s),
-        Y::Sequence(s) => Value::Array(s.into_iter().map(|x| yaml_to_json(x, budget)).collect::<Result<_>>()?),
-        Y::Mapping(m) => {
-            let mut out = Map::new();
-            for (k, x) in m {
-                let k = match k {
-                    Y::String(s) => s,
-                    other => scalar(&yaml_to_json(other, budget)?),
-                };
-                out.insert(k, yaml_to_json(x, budget)?);
+        Ok(Value::Array(out))
+    }
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
+        self.charge(0)?;
+        let mut out = Map::new();
+        while let Some(k) = map.next_key_seed(Budgeted(self.0))? {
+            let k = match k {
+                Value::String(s) => s,
+                other => scalar(&other),
+            };
+            let v = map.next_value_seed(Budgeted(self.0))?;
+            if out.contains_key(&k) {
+                return Err(serde::de::Error::custom(format!("duplicate key `{k}`")));
             }
-            Value::Object(out)
+            out.insert(k, v);
         }
-        // RAML `!include file` and friends: keep a visible marker.
-        Y::Tagged(t) => Value::String(format!("{} {}", t.tag, scalar(&yaml_to_json(t.value, budget)?))),
-    })
+        Ok(Value::Object(out))
+    }
+    // RAML `!include file` and friends: keep a visible marker.
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Value, A::Error> {
+        let (tag, contents) = data.variant::<String>()?;
+        let value = contents.newtype_variant_seed(Budgeted(self.0))?;
+        Ok(Value::String(format!("!{} {}", tag.trim_start_matches('!'), scalar(&value))))
+    }
 }
 
 /// Maximum bracket nesting outside of quoted strings and `#` comments.
@@ -97,6 +142,25 @@ pub fn nesting_depth(s: &str) -> usize {
         prev = c;
     }
     max
+}
+
+/// Approximate size of a value; stops counting once it is past `limit`.
+pub fn weight(v: &Value, limit: usize) -> usize {
+    fn go(v: &Value, limit: usize, total: &mut usize) {
+        *total = total.saturating_add(32);
+        match v {
+            Value::String(s) => *total = total.saturating_add(s.len()),
+            Value::Array(a) => a.iter().for_each(|x| if *total <= limit { go(x, limit, total) }),
+            Value::Object(o) => o.iter().for_each(|(k, x)| if *total <= limit {
+                *total = total.saturating_add(k.len());
+                go(x, limit, total);
+            }),
+            _ => {}
+        }
+    }
+    let mut total = 0;
+    go(v, limit, &mut total);
+    total
 }
 
 pub fn scalar(v: &Value) -> String {

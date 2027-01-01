@@ -3,7 +3,7 @@
   'use strict';
   const native = globalThis.__native;
   delete globalThis.__native;
-  const bm = { modules: Object.create(null), cache: Object.create(null), failure: null };
+  const bm = { modules: Object.create(null), cache: Object.create(null), failure: null, failureAt: null };
   Object.defineProperty(globalThis, '__bm', { value: bm, enumerable: false, configurable: false, writable: false });
 
   bm.call = function (op, arg) {
@@ -27,8 +27,22 @@
     if (e instanceof Error) return (e.name || 'Error') + ': ' + e.message;
     return 'Error: ' + bm.inspect(e);
   };
+  // Position in the user's code; its source is wrapped in one extra first line.
+  bm.where = function (e) {
+    const m = e && typeof e.stack === 'string' && /user_script:(\d+):(\d+)/.exec(e.stack);
+    return m && m[1] > 1 ? { line: m[1] - 1, column: Number(m[2]) } : null;
+  };
+  // Assertion messages stay clean; the position still travels in the structured error.
+  bm.report = function (e) {
+    const at = bm.where(e);
+    const text = bm.describeError(e);
+    return { at, message: text, text: at && e.name !== 'AssertionError' ? text + ' (line ' + at.line + ':' + at.column + ')' : text };
+  };
   bm.fail = function (e) {
-    if (bm.failure === null && !(e && e.__skipSignal)) bm.failure = bm.describeError(e);
+    if (bm.failure !== null || (e && e.__skipSignal)) return;
+    const r = bm.report(e);
+    bm.failure = r.text;
+    bm.failureAt = r.at && { line: r.at.line, column: r.at.column, message: r.message };
   };
 
   // ---- console ----

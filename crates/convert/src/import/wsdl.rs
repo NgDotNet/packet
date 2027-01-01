@@ -5,6 +5,11 @@ use anyhow::{Result, bail};
 use packet_core::*;
 use indexmap::IndexMap;
 
+/// Generated XML: per operation, and for the whole document.
+const MAX_BODY: usize = 256 << 10;
+const MAX_OUTPUT: usize = 32 << 20;
+const MAX_PORTS: usize = 200;
+
 fn local(q: &str) -> &str {
     q.rsplit(':').next().unwrap_or(q)
 }
@@ -36,7 +41,7 @@ impl<'a> Schema<'a> {
         };
         let name = if e.attr("name").is_empty() { local(e.attr("ref")) } else { e.attr("name") };
         let name: String = name.chars().filter(|c| c.is_alphanumeric() || "_-.".contains(*c)).collect();
-        if name.is_empty() || *budget == 0 {
+        if name.is_empty() || *budget == 0 || out.len() > MAX_BODY {
             return;
         }
         *budget -= 1;
@@ -68,9 +73,11 @@ impl<'a> Schema<'a> {
     }
     fn complex(&self, out: &mut String, c: &'a Node, indent: usize, depth: usize, budget: &mut usize) {
         for n in &c.children {
-            if depth > 12 || *budget == 0 {
+            if depth > 12 || *budget == 0 || out.len() > MAX_BODY {
                 return;
             }
+            // types that extend themselves would otherwise branch without ever emitting an element
+            *budget -= 1;
             match n.name.as_str() {
                 "element" => self.element(out, n, "", indent, depth, budget),
                 "sequence" | "all" | "complexContent" | "simpleContent" => self.complex(out, n, indent, depth + 1, budget),
@@ -89,6 +96,11 @@ impl<'a> Schema<'a> {
             }
         }
     }
+}
+
+fn envelope_size(r: &Request) -> usize {
+    let body = match &r.body { Body::Raw { text, .. } => text.len(), _ => 0 };
+    body + r.name.len() + r.docs.len() + r.url.len() + r.headers.iter().map(|h| h.value.len()).sum::<usize>()
 }
 
 pub fn import(name: &str, text: &str) -> Result<Imported> {
@@ -128,8 +140,14 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
     let mut c = Collection { name: root.child("service").map(|s| s.attr("name")).filter(|n| !n.is_empty()).unwrap_or(name).to_owned(), ..Default::default() };
     let is_soap = |n: &Node| n.attrs.iter().any(|a| a.0 == "transport") || n.attrs.iter().any(|a| a.0 == "style");
     let mut total = 0;
+    let (mut ports, mut output) = (0, 0);
     for service in root.all("service") {
         for port in service.all("port") {
+            ports += 1;
+            if ports > MAX_PORTS || output > MAX_OUTPUT {
+                w.push("the WSDL is too large; only part of it was imported".into());
+                break;
+            }
             let Some(binding) = bindings.get(local(port.attr("binding"))) else {
                 w.push(format!("port `{}` refers to a missing binding", port.attr("name")));
                 continue;
@@ -147,6 +165,9 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
             let pt = port_types.get(local(binding.attr("type")));
             for op in binding.all("operation") {
                 total += 1;
+                if output > MAX_OUTPUT {
+                    break;
+                }
                 if total > 1000 {
                     w.push("only the first 1000 operations were imported".into());
                     break;
@@ -158,7 +179,7 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
                 let message = abstract_op.and_then(|o| o.child("input")).and_then(|i| messages.get(local(i.attr("message"))));
                 let mut body = String::new();
                 let mut ns = tns;
-                let mut budget = 300;
+                let mut budget = 3_000;
                 if rpc {
                     for p in message.iter().flat_map(|m| m.all("part")) {
                         body.push_str(&format!("      <{0}>{1}</{0}>\n", esc(p.attr("name")), sample_of(p.attr("type"))));
@@ -194,6 +215,7 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
                     docs: abstract_op.and_then(|o| o.child("documentation")).map(|d| d.text.trim().to_owned()).unwrap_or_default(),
                     ..Default::default()
                 };
+                output += envelope_size(&r);
                 insert_at(&mut c.items, &[port.attr("name").to_owned()], Item::Request(Box::new(r)));
             }
         }

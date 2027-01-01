@@ -6,7 +6,7 @@ use crate::views::{dialogs::Dialog, palette};
 pub enum Action {
     NewTab, NewCollection, NewEnvironment, CloseTab, ForceCloseTab, CloseOtherTabs, CloseAllTabs, ReopenClosed, DuplicateTab,
     NextTab, PrevTab, GoToTab(usize), LastTab, Back, Forward,
-    FocusUrl, Save, SaveAs, Send, SendAndDownload, Cancel,
+    FocusUrl, Save, SaveAll, MoveTabLeft, MoveTabRight, SaveAs, Send, SendAndDownload, Cancel,
     SearchSidebar, ToggleSidebar, ToggleTwoPane, ToggleConsole, ClearConsole, FindReplace, Palette,
     Import, Export, CodeSnippet, Cookies, Trash, Settings, Shortcuts, Globals,
     ZoomIn, ZoomOut, ZoomReset, Section(Section), Rename, Quit,
@@ -48,6 +48,9 @@ impl AppState {
             Forward => self.navigate(false),
             FocusUrl => ctx.memory_mut(|m| m.request_focus(egui::Id::unique("url"))),
             Save => if id.is_some() && self.save_tab(self.active, None) { self.toasts.success("Saved") },
+            SaveAll => self.save_all(),
+            MoveTabLeft => self.move_tab(-1),
+            MoveTabRight => self.move_tab(1),
             SaveAs => {
                 if let Some(Tab { id, kind: TabKind::Request(r), .. }) = self.tabs.get(self.active) {
                     self.dialog = Some(Dialog::save_request(*id, &r.draft, r.collection.clone(), false));
@@ -71,7 +74,7 @@ impl AppState {
             Palette => self.palette = if self.palette.is_some() { None } else { Some(palette::State::default()) },
             Import => self.dialog = Some(Dialog::import()),
             Export => self.dialog = Some(Dialog::export_current(self)),
-            CodeSnippet => match Dialog::code_snippet(self) { Some(d) => self.dialog = Some(d), None => self.toasts.info("Open an HTTP request to generate code") },
+            CodeSnippet => self.code_snippet(),
             Cookies => self.dialog = Some(Dialog::cookies()),
             Trash => self.dialog = Some(Dialog::trash(self)),
             Settings => self.dialog = Some(Dialog::settings(0)),

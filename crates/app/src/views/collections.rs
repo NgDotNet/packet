@@ -1,5 +1,5 @@
 //! Collections sidebar: a virtualised tree with search, drag and drop and context menus.
-use crate::{state::{Action, AppState, Section, TabKind, Target, method_label, protocols}, theme::{self, pal}, views::dialogs::Dialog, widgets::{self, Icon, confirm::Confirm, icons}};
+use crate::{state::{workspace::{Clash, Theirs}, Action, AppState, Section, TabKind, Target, method_label, protocols}, theme::{self, pal}, views::{dialogs::Dialog, reveal}, widgets::{self, Icon, confirm::Confirm, icons}};
 use packet_core::*;
 use eframe::egui::{self, Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
@@ -13,9 +13,10 @@ struct Drag { collection: Id, id: Id, name: String }
 enum Where { Before, Into, After }
 
 enum Cmd {
+    GitHistory(Node),
     Toggle(Id), Open(Node, bool), Select(Id), NewRequest(Node, Protocol), NewFolder(Node), Rename(Node), Duplicate(Node), Delete(Node),
     Cut(Node), Copy(Node), Paste(Node), Move(Node, i32), Group(Node), Drop { from: (Id, Id), onto: Node, place: Where },
-    Feature(Node, Section), Export(Node), Docs(Node),
+    Feature(Node, Section), Export(Node), Docs(Node), Reveal(Node), Terminal(Node),
 }
 
 fn visible(app: &AppState) -> Vec<Node> {
@@ -49,6 +50,7 @@ fn visible(app: &AppState) -> Vec<Node> {
 }
 
 pub fn ui(ui: &mut Ui, app: &mut AppState) {
+    crate::views::git::sidebar_notice(ui, app);
     let p = pal(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(theme::semibold("Collections").size(14.0));
@@ -181,6 +183,7 @@ fn menu(ui: &mut Ui, app: &AppState, n: &Node, cmds: &mut Vec<Cmd>) {
         add(ui, "Generate documentation…", Cmd::Docs(n.clone()));
     } else {
         add(ui, "Open", Cmd::Open(n.clone(), true));
+        add(ui, "Git history", Cmd::GitHistory(n.clone()));
     }
     let mut add = |ui: &mut Ui, label: &str, c: Cmd| { if ui.button(label).clicked() { cmds.push(c); ui.close(); } };
     ui.separator();
@@ -194,6 +197,9 @@ fn menu(ui: &mut Ui, app: &AppState, n: &Node, cmds: &mut Vec<Cmd>) {
     if app.sidebar.clipboard.is_some() { add(ui, "Paste", Cmd::Paste(n.clone())); }
     add(ui, "Move up", Cmd::Move(n.clone(), -1));
     add(ui, "Move down", Cmd::Move(n.clone(), 1));
+    ui.separator();
+    add(ui, reveal::REVEAL, Cmd::Reveal(n.clone()));
+    add(ui, reveal::TERMINAL, Cmd::Terminal(n.clone()));
     ui.separator();
     add(ui, "Delete", Cmd::Delete(n.clone()));
 }
@@ -218,36 +224,66 @@ fn fresh_ids(item: &mut Item) {
 }
 fn contains(item: &Item, id: &str) -> bool { item.id() == id || matches!(item, Item::Folder(f) if f.items.iter().any(|x| contains(x, id))) }
 
-/// Moves (or copies) an item to `folder` of `to`, at `index` or the end.
+/// Moves (or copies) an item to `folder` of `to`, at `index` or the end. Across collections the
+/// target is written first, and the source only changes once the item is safely there.
 fn transfer(app: &mut AppState, from: (&str, &str), to: &str, folder: Option<&str>, index: Option<usize>, copy: bool) {
+    // Notice outside edits first, so that the move applies to what is on disk now.
+    app.sync_outside();
     let Some(item) = app.collection(from.0).and_then(|c| c.find(from.1)).cloned() else { return };
     if folder.is_some_and(|f| contains(&item, f)) && !copy { return app.toasts.error("A folder cannot be moved into itself"); }
+    let undecided = app.files.clashes.iter().any(|c| match c {
+        Clash::Collection { id, .. } => id == to || id == from.0,
+        Clash::Tab { theirs: Theirs::Request(t), .. } => contains(&item, &t.id),
+        _ => false,
+    });
+    if undecided { return app.refuse_undecided(); }
     let mut item = item;
     if copy { fresh_ids(&mut item); }
-    let mut index = index;
-    if !copy && let Some(c) = app.collection_mut(from.0) {
-        // Removing an earlier sibling shifts the insertion point left.
-        if from.0 == to && parent_of(&c.items, from.1, None).as_deref() == folder
-            && let Some((_, pos)) = siblings(&mut c.items, from.1) && index.is_some_and(|i| i > pos)
-        {
-            index = index.map(|i| i - 1);
-        }
-        c.remove(from.1);
-    }
     let id = item.id().to_string();
-    if let Some(list) = app.collection_mut(to).and_then(|c| children(c, folder)) {
-        let at = index.unwrap_or(list.len()).min(list.len());
-        list.insert(at, item);
+    let mut index = index;
+    if from.0 == to {
+        let Some(c) = app.collection_mut(to) else { return };
+        if !copy {
+            // Removing an earlier sibling shifts the insertion point left.
+            if parent_of(&c.items, from.1, None).as_deref() == folder && let Some((_, pos)) = siblings(&mut c.items, from.1) && index.is_some_and(|i| i > pos) { index = index.map(|i| i - 1); }
+            c.remove(from.1);
+        }
     }
-    app.save_collection(to);
-    if from.0 != to && !copy {
-        app.save_collection(from.0);
-        for t in &mut app.tabs { if let TabKind::Request(r) = &mut t.kind && r.draft.id == id { r.collection = Some(to.into()); } }
+    let before = app.collection(to).cloned();
+    let Some(list) = app.collection_mut(to).and_then(|c| children(c, folder)) else { return };
+    let at = index.unwrap_or(list.len()).min(list.len());
+    list.insert(at, item.clone());
+    // One collection is written in one go: refused, nothing on disk changed and the choice is shown.
+    if from.0 == to || copy { return app.save_collection(to); }
+    if !app.try_save_collection(to) { return not_moved(app, to, before); }
+    let source = app.collection(from.0).cloned();
+    if let Some(c) = app.collection_mut(from.0) { c.remove(from.1); }
+    if !app.try_save_collection(from.0) {
+        // Take it out of the target again, so that it exists once.
+        if let Some(c) = app.collection_mut(to) { c.remove(&id); }
+        app.save_collection(to);
+        return not_moved(app, from.0, source);
     }
+    for t in &mut app.tabs {
+        if let TabKind::Request(r) = &mut t.kind && contains(&item, &r.draft.id) && r.collection.as_deref() == Some(from.0) { r.collection = Some(to.into()); }
+    }
+}
+
+/// The move was refused. Nothing of the user's is in `id` beyond the move itself, so the version on
+/// disk is loaded; edited tabs still get the usual choice.
+fn not_moved(app: &mut AppState, id: &str, before: Option<Collection>) {
+    if let Some(at) = app.files.clashes.iter().position(|c| matches!(c, Clash::Collection { id: x, .. } if x == id)) {
+        app.files.clashes.remove(at);
+        app.load_restored("collection", id);
+    } else if let Some(before) = before && let Some(c) = app.collection_mut(id) {
+        *c = before;
+    }
+    app.toasts.error("Not moved: the files could not be written. Nothing was changed.");
 }
 
 fn run(app: &mut AppState, cmd: Cmd) {
     match cmd {
+        Cmd::GitHistory(n) => if let Some(id) = &n.id { crate::views::git::open_request_history(app, &n.collection, id) },
         Cmd::Toggle(id) => { if !app.ui.expanded.remove(&id) { app.ui.expanded.insert(id); } }
         Cmd::Select(id) => { if !app.sidebar.selected.remove(&id) { app.sidebar.selected.insert(id); } }
         Cmd::Open(n, pin) => {
@@ -358,6 +394,17 @@ fn run(app: &mut AppState, cmd: Cmd) {
         Cmd::Feature(n, section) => app.open_feature(section, Some(Target { collection: n.collection, folder: n.id })),
         Cmd::Export(n) => app.dialog = Some(Dialog::export(n.collection, 0)),
         Cmd::Docs(n) => app.dialog = Some(Dialog::export(n.collection, 2)),
+        Cmd::Reveal(n) => match reveal::locate(&app.store.root, &n.collection, n.id.as_ref()) {
+            Some(path) => reveal::reveal(app, path),
+            None => app.toasts.error("This item has no file yet"),
+        },
+        Cmd::Terminal(n) => match reveal::locate(&app.store.root, &n.collection, n.id.as_ref()) {
+            Some(path) => {
+                let dir = if path.is_dir() { path } else { path.parent().map(Into::into).unwrap_or(path) };
+                reveal::terminal(app, dir);
+            }
+            None => app.toasts.error("This item has no file yet"),
+        },
     }
 }
 
@@ -367,6 +414,7 @@ fn parent_of(items: &[Item], id: &str, parent: Option<&str>) -> Option<Id> {
 }
 
 fn delete(app: &mut AppState, n: Node) {
+    if app.files.read_only { return app.toasts.error("Nothing can be deleted while the workspace is read-only."); }
     let what = if n.id.is_none() { "collection" } else if n.method.is_some() { "request" } else { "folder" };
     let body = if n.id.is_none() { format!("“{}” moves to the trash, where it can be restored.", n.name) }
         else { format!("“{}” is removed. A version of the collection is kept so it can be recovered.", n.name) };
@@ -396,4 +444,64 @@ fn delete(app: &mut AppState, n: Node) {
             }
         }
     }).danger());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use packet_core::store::Store;
+    #[test]
+    fn moving_a_request_into_a_changed_collection_keeps_it_on_disk() {
+        let dir = std::env::temp_dir().join(format!("packet-r2-move-{}", new_id()));
+        let (store, _) = Store::open(&dir).unwrap();
+        for c in &crate::demo::workspace().collections { store.save_collection(c).unwrap(); }
+        let mut other = Collection { name: "Target".into(), ..Default::default() };
+        other.id = "c-target".into();
+        store.save_collection(&other).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (store, ws) = crate::state::workspace::load(&dir).unwrap();
+        let mut app = AppState::new(store, ws, AppSettings::default(), rt.handle().clone(), egui::Context::default(), false);
+        let file = dir.join("collections/target/collection.yaml");
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("docs: edited outside\n");
+        std::fs::write(&file, text).unwrap();
+        transfer(&mut app, ("c-orders", "r-list"), "c-target", None, None, false);
+        let (_, disk) = Store::open_read_only(&dir).unwrap();
+        let found = disk.collections.iter().any(|c| c.find("r-list").is_some());
+        println!("pending clashes: {}", app.files.clashes.len());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found, "the moved request is in no collection on disk");
+    }
+
+    #[test]
+    fn a_move_the_target_cannot_take_leaves_both_collections_as_they_were() {
+        let dir = std::env::temp_dir().join(format!("packet-move-{}", new_id()));
+        let (store, _) = Store::open(&dir).unwrap();
+        for c in &crate::demo::workspace().collections { store.save_collection(c).unwrap(); }
+        store.save_collection(&Collection { id: "c-target".into(), name: "Target".into(), ..Default::default() }).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (store, ws) = crate::state::workspace::load(&dir).unwrap();
+        let mut app = AppState::new(store, ws, AppSettings::default(), rt.handle().clone(), egui::Context::default(), false);
+        // The target's folder cannot be written to.
+        let folder = dir.join("collections/target");
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "in the way").unwrap();
+        app.open_request("c-orders", "r-list", true);
+        let id = app.tabs[app.active].id;
+        transfer(&mut app, ("c-orders", "r-list"), "c-target", None, None, false);
+        let (_, disk) = Store::open_read_only(&dir).unwrap();
+        assert!(disk.collections.iter().any(|c| c.id == "c-orders" && c.find("r-list").is_some()), "the source still has it");
+        assert!(app.collection("c-orders").unwrap().find("r-list").is_some());
+        assert_eq!(app.request_tab_mut(id).unwrap().collection.as_deref(), Some("c-orders"));
+        // Folders move with their requests, and their tabs follow.
+        std::fs::remove_file(&folder).unwrap();
+        app.load_restored("collection", "c-target");
+        app.upsert_collection(Collection { id: "c-other".into(), name: "Other".into(), ..Default::default() });
+        transfer(&mut app, ("c-orders", "f-orders"), "c-other", None, None, false);
+        assert_eq!(app.request_tab_mut(id).unwrap().collection.as_deref(), Some("c-other"));
+        let (_, disk) = Store::open_read_only(&dir).unwrap();
+        let holds: Vec<&str> = disk.collections.iter().filter(|c| c.find("r-list").is_some()).map(|c| c.id.as_str()).collect();
+        assert_eq!(holds, ["c-other"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -17,7 +17,7 @@ pub fn prompt(ui: &mut Ui, app: &mut AppState, value: &mut String, kind: &Prompt
     let r = widgets::input(ui, value, "Name", ui.available_width());
     if ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
     let name = value.trim().to_string();
-    let valid = !name.is_empty() && !(matches!(kind, Prompt::NewWorkspace) && (name.contains(['/', '\\']) || name.starts_with('.')));
+    let valid = !name.is_empty() && !(matches!(kind, Prompt::NewWorkspace | Prompt::RenameWorkspace) && !super::workspaces::usable_name(&name));
     if !footer(ui, if matches!(kind, Prompt::NewCollection | Prompt::NewWorkspace) { "Create" } else { "Rename" }, valid, close) { return; }
     *close = true;
     match kind {
@@ -30,8 +30,9 @@ pub fn prompt(ui: &mut Ui, app: &mut AppState, value: &mut String, kind: &Prompt
         }
         Prompt::NewWorkspace => {
             crate::views::header::switch_workspace(app, &name);
-            if app.persist { app.workspaces = packet_core::store::Store::list_workspaces(); }
+            super::workspaces::refresh_list(app);
         }
+        Prompt::RenameWorkspace => super::workspaces::rename(app, &name),
         Prompt::RenameItem(cid, item) => {
             let Some(c) = app.collection_mut(cid) else { return };
             match item {

@@ -37,7 +37,7 @@ pub fn show(ctx: &egui::Context, app: &mut AppState) {
     let Some(mut form) = app.data.form.take() else { return };
     let p = pal(ctx);
     let (mut save, mut close) = (false, false);
-    let modal = egui::Modal::new(egui::Id::unique("data-source")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("data-source")).frame(crate::views::dialogs::frame(ctx)).show(ctx, |ui| {
         ui.set_width(520.0);
         ui.label(theme::semibold(if form.editing { "Edit data source" } else { "Add data source" }).size(16.0));
         ui.add_space(8.0);

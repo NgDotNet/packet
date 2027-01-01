@@ -22,4 +22,4 @@ Please include the version and operating system, the steps to reproduce it, and 
 
 ## Known limits
 
-Collections and environments are stored as plain JSON, including variables marked *secret*. Keep real credentials in the encrypted vault.
+Collections and environments are stored as readable YAML files. Variables marked *secret*, OAuth 2.0 tokens and a collection's proxy and certificate passwords are encrypted outside the workspace; the key is in the system keychain, or in a file only you can read when there is no keychain. Credentials typed straight into a request are saved as written: use a secret variable or the encrypted vault instead. The `backup` folder of a converted workspace, `.env` files, cookies, and proxy and certificate passwords in the app settings are plain text.

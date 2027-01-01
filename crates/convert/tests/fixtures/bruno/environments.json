@@ -1,0 +1,1 @@
+{"info":{"type":"bruno-environment","exportedUsing":"Bruno/4.4.0"},"environments":[{"name":"A","color":"#00ff00","variables":[{"name":"k","value":"v","enabled":true,"secret":false,"type":"text"}]},{"name":"B","extends":"A","variables":[{"name":"s","value":"","enabled":true,"secret":true,"type":"text"}]}]}

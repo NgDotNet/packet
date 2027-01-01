@@ -44,12 +44,12 @@ pub fn workspace() -> Workspace {
         name: "Demo workspace".into(),
         collections: vec![orders, identity],
         environments: vec![
-            Environment { id: "e-stage".into(), name: "Staging".into(), variables: vec![var("base_url", "https://api.staging.example.com"), var("tenant", "acme"), var("customer_id", "cus_8812"), secret] },
-            Environment { id: "e-prod".into(), name: "Production".into(), variables: vec![var("base_url", "https://api.example.com")] },
+            Environment { id: "e-stage".into(), name: "Staging".into(), variables: vec![var("base_url", "https://api.staging.example.com"), var("tenant", "acme"), var("customer_id", "cus_8812"), secret], ..Default::default() },
+            Environment { id: "e-prod".into(), name: "Production".into(), variables: vec![var("base_url", "https://api.example.com")], ..Default::default() },
         ],
         globals: vec![var("locale", "en-GB")],
         active_env: Some("e-stage".into()),
-        cookies: vec![],
+        cookies: vec![], ..Default::default()
     }
 }
 
@@ -143,18 +143,35 @@ pub fn setup(app: &mut AppState, view: &str) {
         "export" => app.dialog = Some(Dialog::export("c-orders".into(), 0)),
         "save" => app.dialog = Some(Dialog::save_request(list_tab, &Request::default(), Some("c-orders".into()), false)),
         "runner" => { app.section = Section::Runner; views::runner::demo(app); }
+        "runner prompt" => { app.section = Section::Runner; views::runner::demo(app); app.ask_for(views::prompts::Pending::Run, vec!["One-time code".into(), "Tenant".into()]); }
+        "runner tags" => { app.section = Section::Runner; views::runner::demo_tags(app); }
+        "mocks routes" => { app.section = Section::Mocks; views::mocks::demo(app); let id = app.mocks.mocks[1].id.clone(); app.mocks.select(id); app.mocks.tab = views::mocks::Tab::Routes; app.mocks.response = 1; }
+        "mocks new" => { app.section = Section::Mocks; views::mocks::demo(app); app.mocks.new = Some(views::mocks::NewMock { kind: views::mocks::NewKind::OpenApi, source: "https://example.com/openapi.yaml".into(), ..Default::default() }); }
+        "sync" => { app.section = Section::ApiSpecs; views::apispecs::demo_sync(app); }
         "performance" => { app.section = Section::Performance; views::performance::demo(app); }
         "api specs" | "apispecs" => { app.section = Section::ApiSpecs; views::apispecs::demo(app); }
         "api specs outline" => { app.section = Section::ApiSpecs; views::apispecs::demo(app); app.apispecs.tab = views::apispecs::Tab::Outline; }
         "git" => { app.section = Section::Git; views::git::demo(app); }
+        "git-history" => { app.section = Section::Git; views::git::demo_tab(app, views::git::Tab::History); }
+        "git-branches" => { app.section = Section::Git; views::git::demo_tab(app, views::git::Tab::Branches); }
+        "git-stash" => { app.section = Section::Git; views::git::demo_tab(app, views::git::Tab::Stash); }
+        "git-trust" => { app.section = Section::Git; views::git::demo_trust(app); }
+        "git-conflicts" => { app.section = Section::Git; views::git::demo_tab(app, views::git::Tab::Conflicts); }
+        "import-preview" | "import-git" | "import-choose" => { app.dialog = Some(Dialog::import()); views::dialogs::demo_import(app, view); }
+        "export-bruno" => app.dialog = Some(Dialog::export("c-orders".into(), 4)),
+        "export-folder" => app.dialog = Some(Dialog::export("c-orders".into(), 5)),
         "vault" => { app.section = Section::Vault; views::vault::demo(app, false); }
         "vault locked" => { app.section = Section::Vault; views::vault::demo(app, true); }
         "ai" => { app.section = Section::Ai; views::vault::demo(app, false); views::ai::demo(app); }
         "data" => { app.section = Section::Data; views::data::demo(app, false); }
         "data chart" => { app.section = Section::Data; views::data::demo(app, false); app.data.view = views::data::ResultView::Chart; }
         "packages" => { app.section = Section::Data; views::data::demo(app, true); }
+        other if views::reqdemo::setup(app, other, list_tab) => {}
+        other if views::outside::demo(app, other) => {}
         other if views::stream::demo(app, other) => {}
         "monitors" => { app.section = Section::Monitors; views::monitors::demo(app); }
+        "monitors paused" => { app.section = Section::Monitors; views::monitors::demo_paused(app, false); }
+        "monitors notice" => views::monitors::demo_paused(app, true),
         "mocks" => { app.section = Section::Mocks; views::mocks::demo(app); }
         "capture" => { app.section = Section::Capture; views::capture::demo(app, views::capture::Source::Proxy); }
         "webhooks" => { app.section = Section::Capture; views::capture::demo(app, views::capture::Source::Webhooks); }

@@ -117,7 +117,12 @@ pub fn open_session(app: &AppState, collection: Option<&str>, draft: &Request) -
 
 pub fn connect(app: &mut AppState, tab: u64, collection: Option<&str>, draft: &Request, page: &mut Page) {
     page.error = None;
-    let session = match open_session(app, collection, draft) {
+    let located = app.located(collection, draft);
+    let scopes = app.scopes_of(collection, &draft.url);
+    if app.hold_for_references(crate::views::prompts::Pending::Connect { tab }, &located, &scopes, true) { return; }
+    let opened = open_session(app, collection, draft);
+    app.asks.done();
+    let session = match opened {
         Ok(s) => s,
         Err(e) => {
             page.error = Some(format!("{e:#}"));
@@ -443,6 +448,7 @@ fn draw(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab, page: &mu
         cx.app.actions.remove(i);
         if !cx.page.live() { cx.connect(); }
     }
+    if cx.app.asks.take_connect(cx.tab) && !cx.page.live() { cx.connect(); }
     title_row(ui, &mut cx);
     ui.add_space(2.0);
     connection_bar(ui, &mut cx);

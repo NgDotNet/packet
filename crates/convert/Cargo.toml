@@ -26,5 +26,6 @@ jsonschema.workspace = true
 handlebars.workspace = true
 jsonpath-rust.workspace = true
 zip.workspace = true
+sha2.workspace = true
 prost-reflect.workspace = true
 protox.workspace = true

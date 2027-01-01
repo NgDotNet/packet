@@ -22,7 +22,7 @@ fn environment_round_trips_without_leaking_current_values() {
         Variable { key: "a".into(), value: "local-only".into(), initial: "shared".into(), ..Default::default() },
         Variable { key: "b".into(), value: "2".into(), initial: "2".into(), secret: true, enabled: false, ..Default::default() },
         Variable { key: "c".into(), value: "local-secret".into(), secret: true, ..Default::default() },
-    ] };
+    ], ..Default::default() };
     let text = export::environment(&e);
     assert!(!text.contains("local-only"));
     let back = &import::import("e.json", &text).unwrap().environments[0];

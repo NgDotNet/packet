@@ -12,7 +12,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
             egui::ScrollArea::horizontal().max_width(width).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| { for i in 0..app.tabs.len() { tab(ui, app, i); } });
             });
-            if widgets::icon_button_sized(ui, Icon::Plus, "New tab", 30.0, false).clicked() { app.actions.push(Action::NewTab); }
+            if widgets::icon_button_sized(ui, Icon::Plus, &crate::views::shortcuts::tip(ui.ctx(), "New tab", Action::NewTab), 30.0, false).clicked() { app.actions.push(Action::NewTab); }
             let more = widgets::icon_button_sized(ui, Icon::More, "Tab actions", 30.0, false);
             egui::Popup::menu(&more).show(|ui| overflow(ui, app));
         });
@@ -21,7 +21,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
 
 fn overflow(ui: &mut Ui, app: &mut AppState) {
     ui.set_min_width(220.0);
-    for (label, a) in [("Duplicate tab", Action::DuplicateTab), ("Close tab", Action::CloseTab), ("Force close tab", Action::ForceCloseTab), ("Close all but this", Action::CloseOtherTabs), ("Close all", Action::CloseAllTabs)] {
+    for (label, a) in [("Duplicate tab", Action::DuplicateTab), ("Close tab", Action::CloseTab), ("Force close tab", Action::ForceCloseTab), ("Close all but this", Action::CloseOtherTabs), ("Close all", Action::CloseAllTabs), ("Save all", Action::SaveAll), ("Move tab left", Action::MoveTabLeft), ("Move tab right", Action::MoveTabRight)] {
         if ui.button(label).clicked() { app.actions.push(a); ui.close(); }
     }
     if ui.button("Force close all").clicked() { app.close_many(None, true); ui.close(); }

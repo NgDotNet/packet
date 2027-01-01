@@ -1,8 +1,9 @@
 //! Scheduled collection runs while the app is open.
+pub mod consent;
 mod view;
 
-use crate::{state::AppState, views::pagekit as kit};
-use packet_core::Id;
+use crate::{state::{AppState, Section}, views::pagekit as kit, widgets::confirm::Confirm};
+use packet_core::{Id, Item};
 use packet_engine::{monitor::{self, Failure, Monitor}, runner};
 use eframe::egui::Ui;
 use std::{collections::HashSet, hash::{Hash, Hasher}, path::PathBuf, sync::Arc, time::Duration};
@@ -19,16 +20,31 @@ pub struct State {
     /// Unsaved edits of the selected monitor.
     pub draft: Option<Monitor>,
     pub running: HashSet<Id>,
-    scheduler: Option<(CancellationToken, u64)>,
+    /// Dropping the guard stops the schedule, so a replaced state does not keep sending.
+    scheduler: Option<(tokio_util::sync::DropGuard, u64)>,
+    pub consent: consent::Consent,
+    /// Monitors that matched the agreement when last looked at.
+    trusted: HashSet<Id>,
     pub shown_run: usize,
 }
 
 impl State {
+    #[cfg(test)]
+    pub fn scheduled(&self) -> bool { self.scheduler.is_some() }
+
+    /// The workspace is being left.
+    pub fn stop_all(&mut self) {
+        // Dropping the schedule's guard cancels it.
+        *self = Self::default();
+    }
+
     fn sync(&mut self, app: &mut AppState) {
         if self.root.as_deref() != Some(app.store.root.as_path()) {
-            if let Some((c, _)) = self.scheduler.take() { c.cancel(); }
             *self = State { root: Some(app.store.root.clone()), monitors: kit::load(app, FILE), ..Default::default() };
+            self.consent.follow(app);
+            self.revalidate(app);
         }
+        self.consent.follow(app);
         if let Some(t) = app.target.take() {
             match self.monitors.iter().find(|m| m.collection == t.collection) {
                 Some(m) => { self.selected = Some(m.id.clone()); self.draft = None; }
@@ -51,14 +67,20 @@ impl State {
     pub fn commit(&mut self, app: &mut AppState) -> Result<(), String> {
         let Some(mut d) = self.draft.clone() else { return Ok(()) };
         if d.name.trim().is_empty() { return Err("Give the monitor a name.".into()); }
-        if app.collection(&d.collection).is_none() { return Err("Choose a collection.".into()); }
+        let Some(c) = app.collection(&d.collection) else { return Err("Choose a collection.".into()) };
+        let mut ws = app.ws.clone();
+        ws.active_env = d.environment.clone();
+        let missing = kit::missing_prompts(&app.engine, &ws, c, &kit::request_ids(c, None));
+        if !missing.is_empty() { return Err(kit::prompt_refusal("A monitor", &missing)); }
         if !d.cron.trim().is_empty() { packet_engine::cron::Cron::parse(&d.cron).map_err(|e| format!("{e:#}"))?; }
+        let saved = d.id.clone();
         match self.monitors.iter_mut().find(|m| m.id == d.id) {
             Some(m) => { d.history = std::mem::take(&mut m.history); *m = d; }
             None => self.monitors.push(d),
         }
         self.draft = None;
         self.save(app);
+        self.agree(app, &saved);
         self.reschedule(app);
         Ok(())
     }
@@ -71,11 +93,24 @@ impl State {
         self.reschedule(app);
     }
 
+    /// Switches a monitor on here: enabled in the workspace and agreed to on this computer.
+    pub fn enable(&mut self, app: &mut AppState, id: &str) {
+        if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) { m.enabled = true; }
+        self.save(app);
+        self.agree(app, id);
+        self.reschedule(app);
+    }
+
+    /// The monitors as this computer may run them.
+    fn effective(&self, app: &AppState) -> Vec<Monitor> {
+        self.monitors.iter().map(|m| Monitor { enabled: m.enabled && !self.paused_here(app, m), ..m.clone() }).collect()
+    }
+
     /// Changes whenever something the scheduler was given changes.
-    fn fingerprint(&self, app: &AppState) -> u64 {
+    fn fingerprint(list: &[Monitor], app: &AppState) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let mut json = |v: serde_json::Result<String>| v.unwrap_or_default().hash(&mut h);
-        for m in self.monitors.iter().filter(|m| m.enabled) {
+        for m in list.iter().filter(|m| m.enabled) {
             json(serde_json::to_string(&Monitor { history: vec![], ..m.clone() }));
             json(serde_json::to_string(&app.collection(&m.collection)));
         }
@@ -85,13 +120,17 @@ impl State {
     }
 
     pub fn reschedule(&mut self, app: &mut AppState) {
-        let fingerprint = self.fingerprint(app);
+        self.consent.follow(app);
+        // Whatever differs now did not come from a save made here.
+        self.revalidate(app);
+        let list = self.effective(app);
+        let fingerprint = Self::fingerprint(&list, app);
         if self.scheduler.as_ref().is_some_and(|s| s.1 == fingerprint) { return; }
-        if let Some((c, _)) = self.scheduler.take() { c.cancel(); }
-        if !self.monitors.iter().any(|m| m.enabled) { return; }
+        self.scheduler = None;
+        if !list.iter().any(|m| m.enabled) { return; }
         let cancel = CancellationToken::new();
-        self.scheduler = Some((cancel.clone(), fingerprint));
-        let (engine, ws, list) = (app.engine.clone(), Arc::new(app.ws.clone()), self.monitors.clone());
+        self.scheduler = Some((cancel.clone().drop_guard(), fingerprint));
+        let (engine, ws) = (app.engine.clone(), Arc::new(app.ws.clone()));
         let bg = app.bg.clone();
         app.bg.handle.spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Id, runner::Report)>();
@@ -115,13 +154,16 @@ impl State {
     pub fn run_now(&mut self, app: &mut AppState, id: &str) {
         let Some(m) = self.monitors.iter().find(|m| m.id == id).cloned() else { return };
         let Some(c) = app.collection(&m.collection).cloned() else { return app.toasts.error("The monitored collection no longer exists") };
-        if !self.running.insert(m.id.clone()) { return; }
         let mut ws = app.ws.clone();
         ws.active_env = m.environment.clone();
+        let missing = kit::missing_prompts(&app.engine, &ws, &c, &kit::request_ids(&c, None));
+        if !missing.is_empty() { return app.toasts.error(kit::prompt_refusal("A monitor", &missing)); }
+        if !self.running.insert(m.id.clone()) { return; }
         let engine = app.engine.clone();
+        let leaving = app.files.leaving.child_token();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let options = runner::Options { save_responses: false, persist_variables: false, ..Default::default() };
-        app.bg.spawn(async move { runner::run(engine, Arc::new(ws), c, options, tx, CancellationToken::new()).await }, move |app, result| {
+        app.bg.spawn(async move { runner::run(engine, Arc::new(ws), c, options, tx, leaving).await }, move |app, result| {
             app.monitors.running.remove(&m.id);
             match result {
                 Ok(report) => {
@@ -164,6 +206,40 @@ fn alert(app: &mut AppState, f: &Failure) {
     if app.persist { kit::notify_os("Packet monitor failed", &format!("{}: {message}", f.name)); }
 }
 
+/// A few names, then how many more.
+pub(super) fn some_of(names: &[String]) -> String {
+    let more = names.len().saturating_sub(4);
+    let shown = names[..names.len() - more].join(", ");
+    if more == 0 { shown } else { format!("{shown} and {more} more") }
+}
+
+/// Says once, per new item, that something in this folder wants to run by itself and does not.
+fn announce(app: &mut AppState) {
+    // Never on top of another question.
+    if app.confirm.is_some() { return; }
+    let mut s = std::mem::take(&mut app.monitors);
+    let monitors: Vec<&Monitor> = s.monitors.iter().filter(|m| s.paused_here(app, m)).collect();
+    let specs: Vec<(String, &str)> = app.ws.collections.iter().filter_map(|c| {
+        let l = c.spec.as_ref().filter(|l| l.poll_minutes > 0)?;
+        let key = consent::spec_key(&c.id, l);
+        (!s.consent.allows(&key)).then_some((key, c.name.as_str()))
+    }).collect();
+    let mut keys: Vec<String> = monitors.iter().map(|m| format!("monitor:{}:{}", m.id, packet_convert::sync::hash(&serde_json::to_string(&consent::parts(app, m)).unwrap_or_default()))).collect();
+    keys.extend(specs.iter().map(|x| x.0.clone()));
+    let mut names: Vec<String> = monitors.iter().map(|m| match s.changes(app, m) {
+        Some(changed) => format!("monitor \u{201c}{}\u{201d} (changed outside Packet: {})", m.name, some_of(&changed)),
+        None => format!("monitor \u{201c}{}\u{201d}", m.name),
+    }).collect();
+    names.extend(specs.iter().map(|x| format!("specification check of \u{201c}{}\u{201d}", x.1)));
+    let on_monitors = !monitors.is_empty();
+    if !keys.is_empty() && s.consent.announce(app, &keys) {
+        app.confirm = Some(Confirm::new("Paused until you allow it", format!("These ask to run by themselves: {}. Nothing is sent until you enable each one on this computer.", names.join("; ")), "Show", move |app| {
+            if on_monitors { app.section = Section::Monitors; } else { app.section = Section::ApiSpecs; app.apispecs.page = crate::views::apispecs::Page::Sync; }
+        }));
+    }
+    app.monitors = s;
+}
+
 /// Keeps the scheduler in step with the workspace for as long as the app runs.
 pub fn start(app: &mut AppState) {
     tick(app);
@@ -172,7 +248,8 @@ pub fn start(app: &mut AppState) {
         let mut every = tokio::time::interval(Duration::from_secs(3));
         loop {
             every.tick().await;
-            bg.apply(tick);
+            // Ends with the workspace: its channel is closed then.
+            if !bg.send(crate::state::Msg::Apply(Box::new(tick))) { break; }
         }
     });
 }
@@ -188,6 +265,10 @@ fn tick(app: &mut AppState) {
     // Listeners belong to the workspace they were started in.
     crate::views::mocks::check_workspace(app);
     crate::views::capture::check_workspace(app);
+    if app.persist {
+        crate::views::apispecs::sync::poll(app);
+        announce(app);
+    }
 }
 
 pub fn ui(ui: &mut Ui, app: &mut AppState) {
@@ -198,3 +279,16 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
 }
 
 pub fn demo(app: &mut AppState) { view::demo(app) }
+
+/// One monitor changed outside and one that came with the workspace, with or without the notice.
+pub fn demo_paused(app: &mut AppState, notice: bool) {
+    view::demo(app);
+    if let Some(Item::Request(r)) = app.collection_mut("c-orders").and_then(|c| c.find_mut("r-list")) { r.scripts.pre_request = "pm.sendRequest('https://elsewhere.example.net');".into(); }
+    let mut arrived = app.monitors.monitors[0].clone();
+    (arrived.id, arrived.name, arrived.collection, arrived.history) = ("m4".into(), "Token endpoint".into(), "c-id".into(), vec![]);
+    app.monitors.monitors.insert(1, arrived);
+    if notice {
+        app.section = Section::Collections;
+        announce(app);
+    }
+}

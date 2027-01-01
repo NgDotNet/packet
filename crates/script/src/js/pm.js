@@ -394,8 +394,14 @@
   bm.init = function (input) {
     const scopes = {};
     for (const name of ['local', 'data', 'environment', 'collection', 'globals']) scopes[name] = new VariableScope(input.scopes[name]);
-    const layers = () => [scopes.local, scopes.data, scopes.environment, scopes.collection, scopes.globals].map(s => s._map);
+    // Request and folder variables are read-only here: they belong to the saved request.
+    const inherited = ['request', 'folder'].map(n => new Map(input.scopes[n]));
+    const layers = () => [scopes.local._map, scopes.data._map, ...inherited, scopes.environment._map, scopes.collection._map, scopes.globals._map];
     const resolve = s => replaceIn(s, layers());
+    const processEnv = {
+      get(key) { const v = bm.call('processEnv', { key: str(key) }).value; return v === null ? undefined : v; },
+      has(key) { return processEnv.get(key) !== undefined; },
+    };
     const variables = {
       get(key) { const m = layers().find(m => m.has(String(key))); return m ? m.get(String(key)) : undefined; },
       has(key) { return layers().some(m => m.has(String(key))); },
@@ -410,7 +416,7 @@
     const isTest = input.phase === 'test';
     const request = new ScriptRequest(input.request);
     const response = input.response ? new ScriptResponse(input.response) : undefined;
-    const state = { next: null, skip: false, visualizer: null };
+    const state = { next: null, skip: false, stop: false, visualizer: null };
     const info = input.info;
     const requestUrl = () => resolve(request.url.toString());
 
@@ -424,8 +430,9 @@
         if (done) return;
         done = true;
         const failed = error !== undefined && error !== null;
-        const text = !failed ? null : error instanceof Error ? bm.describeError(error) : bm.inspect(error);
-        bm.call('testEnd', { index, passed: !failed && !skipped, skipped: !!skipped, error: text });
+        const r = failed && error instanceof Error ? bm.report(error) : null;
+        const text = !failed ? null : r ? r.text : bm.inspect(error);
+        bm.call('testEnd', { index, passed: !failed && !skipped, skipped: !!skipped, error: text, at: r && r.at, message: r && r.message });
       };
     }
     function test(name, fn) {
@@ -504,6 +511,7 @@
       location,
       setNextRequest,
       runRequest: id => hostAsync('runRequest', { target: String(id) }).then(v => new ScriptResponse(v)),
+      stopRun() { state.stop = true; },
     };
     if (!isTest) {
       execution.skipRequest = () => {
@@ -587,6 +595,7 @@
         unset: key => attempt(() => { bm.call('vaultSet', { key: str(key), value: null }); }),
       },
       datasets,
+      processEnv,
       message: response && { data: response.text(), text: () => response.text(), json: () => response.json() },
     };
     Object.defineProperty(globalThis, 'pm', { value: pm, writable: true, configurable: true, enumerable: true });
@@ -595,7 +604,7 @@
 
     const plain = v => v === undefined ? 'undefined' : v === null ? 'null' : str(v);
     bm.finish = function () {
-      const out = { scopes: {}, request: null, legacyTests: [], next: state.next, skip: state.skip, visualizer: state.visualizer, error: bm.failure };
+      const out = { scopes: {}, request: null, legacyTests: [], next: state.next, skip: state.skip, stop: state.stop, visualizer: state.visualizer, error: bm.failure, errorAt: bm.failureAt };
       for (const name of Object.keys(scopes)) out.scopes[name] = Array.from(scopes[name]._map, ([k, v]) => [k, plain(v)]);
       try { out.request = request._export(); }
       catch (e) { out.error = out.error || bm.describeError(e); }

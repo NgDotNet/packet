@@ -1,5 +1,5 @@
 //! Response pane: body viewers, headers, cookies, tests, timings, network and visualizer.
-use crate::{state::{AppState, RequestTab}, theme::{self, pal}, widgets::{self, Icon, bigtext, code, highlight::Lang}};
+use crate::{state::{AppState, ReqSection, RequestTab, TabKind}, theme::{self, pal}, widgets::{self, Icon, bigtext, code, confirm::Confirm, highlight::Lang}};
 use packet_core::*;
 use packet_engine::SendResult;
 use eframe::egui::{self, RichText, Sense, Stroke, Ui, vec2};
@@ -17,6 +17,15 @@ pub struct ViewState {
     pub lang: Option<Lang>,
     pub show_find: bool,
     pub find: bigtext::Find,
+    pub show_filter: bool,
+    pub filter: String,
+    /// The expression last applied and what it gave.
+    pub filtered: Option<(String, Result<Arc<String>, String>)>,
+    filtering: bool,
+    pub editor: Option<Box<crate::views::examples::Editor>>,
+    pub captured: Vec<crate::views::reqvars::Captured>,
+    /// (post-response, line) to show in the script editor.
+    pub goto: Option<(bool, u32)>,
     pub validation: Option<crate::views::validation::Report>,
     pretty: Option<(Lang, Arc<String>)>,
     pending: bool,
@@ -28,7 +37,7 @@ pub struct ViewState {
 impl ViewState {
     /// Drops everything derived from the previous response; keeps the chosen tab and mode.
     pub fn reset(&mut self) {
-        *self = ViewState { tab: self.tab, mode: self.mode, show_find: self.show_find, find: bigtext::Find { query: std::mem::take(&mut self.find.query), ..Default::default() }, ..Default::default() };
+        *self = ViewState { tab: self.tab, mode: self.mode, show_find: self.show_find, find: bigtext::Find { query: std::mem::take(&mut self.find.query), ..Default::default() }, show_filter: self.show_filter, filter: std::mem::take(&mut self.filter), editor: self.editor.take(), ..Default::default() };
     }
 }
 
@@ -49,36 +58,54 @@ pub fn time_text(ms: f64) -> String { if ms < 1000.0 { format!("{ms:.0} ms") } e
 
 pub fn examples_menu(ui: &mut Ui, app: &mut AppState, r: &mut RequestTab) {
     let p = pal(ui.ctx());
-    ui.set_min_width(280.0);
-    let mut delete = None;
+    ui.set_min_width(320.0);
+    let (mut delete, mut duplicate, mut edit) = (None, None, None);
     for (i, e) in r.draft.examples.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(e.status.to_string()).monospace().color(theme::status_color(&p, e.status)));
-            if ui.button(&e.name).clicked() {
+            if ui.add(egui::Button::new(e.name.chars().take(34).collect::<String>())).on_hover_text("Show this example as the response").clicked() {
                 let resp = Response { status: e.status, reason: e.reason.clone(), headers: e.headers.clone(), body: e.body.clone().into_bytes(), response_body_bytes: e.body.len() as u64, ..Default::default() };
                 r.result = Some(Arc::new(SendResult { request: r.draft.clone(), response: Some(resp), ..Default::default() }));
                 r.view.reset();
                 r.view.tab = Tab::Body;
                 ui.close();
             }
-            if widgets::icon_button_sized(ui, Icon::Trash, "Delete example", 20.0, false).clicked() { delete = Some(i); ui.close(); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::icon_button_sized(ui, Icon::Trash, "Delete example", 20.0, false).clicked() { delete = Some(i); ui.close(); }
+                if widgets::icon_button_sized(ui, Icon::Copy, "Duplicate example", 20.0, false).clicked() { duplicate = Some(i); ui.close(); }
+                if ui.add(egui::Button::new(RichText::new("Edit").size(11.5).color(p.info)).frame(false)).on_hover_text("Rename, edit and set mock rules").clicked() { edit = Some(e.clone()); ui.close(); }
+            });
         });
     }
-    if let Some(i) = delete {
-        let id = r.draft.examples.remove(i).id;
+    if !r.draft.examples.is_empty() { ui.separator(); }
+    if ui.button("New example…").clicked() { crate::views::examples::edit(r, crate::views::examples::blank(&r.draft), true); ui.close(); }
+    if let Some(e) = edit { crate::views::examples::edit(r, e, false); }
+    if let Some(i) = duplicate { crate::views::examples::duplicate(app, r, i); }
+    if let Some(i) = delete && let Some(e) = r.draft.examples.get(i) {
+        let (id, name, tab_request) = (e.id.clone(), e.name.clone(), r.draft.id.clone());
+        app.confirm = Some(Confirm::new("Delete example?", format!("“{name}” is removed from the request."), "Delete", move |app| delete_example(app, &tab_request, &id)).danger());
+    }
+}
+
+fn delete_example(app: &mut AppState, request: &str, id: &str) {
+    let mut write = None;
+    for t in &mut app.tabs {
+        let TabKind::Request(r) = &mut t.kind else { continue };
+        if r.draft.id != request { continue; }
+        r.draft.examples.retain(|e| e.id != id);
         if let (Some(c), Some(s)) = (r.collection.clone(), r.saved.as_mut()) {
             s.examples.retain(|e| e.id != id);
-            let s = s.clone();
-            app.upsert_request(&c, None, s);
+            write = Some((c, s.clone()));
         }
     }
+    if let Some((c, s)) = write { app.upsert_request(&c, None, s); }
 }
 
 fn save_example(app: &mut AppState, r: &mut RequestTab, resp: &Response) {
     let (Some(collection), Some(saved)) = (r.collection.clone(), r.saved.as_mut()) else { return };
     let e = Example {
         id: new_id(), name: format!("{} {}", resp.status, resp.reason), method: r.draft.method.clone(), url: crate::views::request::compose_url(&r.draft),
-        request_body: resp.sent.body_preview.clone(), status: resp.status, reason: resp.reason.clone(), headers: resp.headers.clone(), body: resp.text(),
+        request_body: resp.sent.body_preview.clone(), status: resp.status, reason: resp.reason.clone(), headers: resp.headers.clone(), body: resp.text(), ..Default::default()
     };
     r.draft.examples.push(e.clone());
     saved.examples.push(e);
@@ -111,12 +138,14 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
             ui.label(theme::semibold(if result.skipped { "Request skipped by script" } else { "Could not send the request" }).size(14.0).color(p.error));
             if let Some(e) = &result.error { ui.add(egui::Label::new(RichText::new(e).monospace()).wrap().selectable(true)); }
         });
+        if !result.script_errors.is_empty() { script_errors(ui, app, r, &result); }
         if !result.tests.is_empty() { tests(ui, &result.tests); }
         return;
     };
 
     let passed = result.tests.iter().filter(|t| t.passed).count();
     let badge = if result.tests.is_empty() { String::new() } else { format!("{passed}/{}", result.tests.len()) };
+    let secrets = app.var_ctx(r.collection.as_deref()).secrets;
     let mut items = vec![
         (Tab::Body, "Body", String::new()),
         (Tab::Cookies, "Cookies", if resp.cookies.is_empty() { String::new() } else { resp.cookies.len().to_string() }),
@@ -135,7 +164,8 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
 
     status_line(ui, app, tab, r, resp);
     widgets::tabs(ui, &mut r.view.tab, &items);
-    if let Some(e) = &result.error { ui.add(egui::Label::new(RichText::new(e).color(p.warn)).wrap()); }
+    if !result.script_errors.is_empty() { script_errors(ui, app, r, &result); }
+    else if let Some(e) = &result.error { ui.add(egui::Label::new(RichText::new(e).color(p.warn)).wrap()); }
     match r.view.tab {
         Tab::Body => body(ui, app, tab, &mut r.view, resp),
         Tab::Headers => grid(ui, "resp-headers", &["Name", "Value"], resp.headers.iter().map(|h| vec![h.key.clone(), h.value.clone()]).collect()),
@@ -149,7 +179,12 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
                 ]).collect());
             }
         }
-        Tab::Tests => tests(ui, &result.tests),
+        Tab::Tests if r.view.captured.is_empty() => tests(ui, &result.tests),
+        // One scroll area, so a long list never pushes the request editor away.
+        Tab::Tests => { egui::ScrollArea::vertical().id_salt("saved-and-tests").auto_shrink(false).show(ui, |ui| {
+            crate::views::reqvars::captured_list(ui, &r.view.captured, &secrets);
+            if !result.tests.is_empty() { test_rows(ui, &result.tests); }
+        }); }
         Tab::Timing => { egui::ScrollArea::vertical().show(ui, |ui| waterfall(ui, &resp.timings, ui.available_width().min(640.0))); }
         Tab::Network => { egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| network(ui, resp)); }
         Tab::Validation => if let Some(v) = &r.view.validation { crate::views::validation::ui(ui, v) },
@@ -159,6 +194,29 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
             widgets::hint(ui, "Text preview. Charts and styling are visible in the browser.");
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| { ui.add(egui::Label::new(html_to_text(html)).wrap().selectable(true)); });
         }
+    }
+}
+
+/// Failed script lines; the request's own scripts can be opened at the line.
+fn script_errors(ui: &mut Ui, app: &mut AppState, r: &mut RequestTab, result: &SendResult) {
+    let p = pal(ui.ctx());
+    let own = app.located(r.collection.as_deref(), &r.draft).scripts.len().saturating_sub(1);
+    for e in result.script_errors.iter().take(4) {
+        let post = e.phase == packet_script::Phase::PostResponse;
+        let phase = if post { "Post-response" } else { "Pre-request" };
+        ui.horizontal(|ui| {
+            if e.script == own {
+                let link = RichText::new(format!("{phase} script, line {}", e.line)).size(12.0).color(p.info).underline();
+                if ui.add(egui::Label::new(link).sense(Sense::click())).on_hover_text("Show in the script editor").clicked() {
+                    r.section = ReqSection::Scripts;
+                    r.view.goto = Some((post, e.line));
+                }
+            } else {
+                ui.label(RichText::new(format!("{phase} script of a folder or collection, line {}", e.line)).size(12.0).color(p.dim));
+            }
+            let what = match &e.test { Some(t) => format!("{t}: {}", e.message), None => e.message.clone() };
+            ui.add(egui::Label::new(RichText::new(what).size(12.0).color(p.error)).truncate()).on_hover_text(&e.message);
+        });
     }
 }
 
@@ -273,6 +331,8 @@ fn body(ui: &mut Ui, app: &mut AppState, tab: u64, v: &mut ViewState, resp: &Res
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::icon_button(ui, Icon::Copy, "Copy response body").clicked() { ui.ctx().copy_text(resp.text()); app.toasts.success("Response copied"); }
             let textual = matches!(v.mode, Mode::Pretty | Mode::Raw | Mode::Hex);
+            let filterable = !binary && matches!(lang, Lang::Json | Lang::Xml | Lang::Html) && matches!(v.mode, Mode::Pretty | Mode::Raw);
+            if filterable && widgets::ghost(ui, if v.show_filter { "Hide filter" } else { "Filter" }).on_hover_text("Show only part of the response").clicked() { v.show_filter = !v.show_filter; }
             if textual && widgets::icon_button_sized(ui, Icon::Search, "Search in response", 26.0, v.show_find).clicked() { v.show_find = !v.show_find; if v.show_find { ui.memory_mut(|m| m.request_focus(view_id.with("q"))); } }
             if textual && widgets::ghost(ui, if app.settings.wrap_lines { "No wrap" } else { "Wrap" }).clicked() { app.settings.wrap_lines = !app.settings.wrap_lines; app.settings_changed(); }
         });
@@ -298,6 +358,7 @@ fn body(ui: &mut Ui, app: &mut AppState, tab: u64, v: &mut ViewState, resp: &Res
     if resp.truncated { ui.label(RichText::new("The response is larger than the configured limit; only the first part is shown. Raise the limit in the request settings or use Send and download.").color(p.warn).size(12.0)); }
     if resp.body.is_empty() { widgets::empty_state(ui, Icon::Check, "Empty body", "The server returned no content."); return; }
 
+    let filtered = if v.show_filter && !binary && matches!(lang, Lang::Json | Lang::Xml | Lang::Html) && matches!(v.mode, Mode::Pretty | Mode::Raw) { filter_bar(ui, app, tab, v, resp, lang) } else { None };
     let wrap = app.settings.wrap_lines;
     let text_view = |ui: &mut Ui, v: &mut ViewState, text: &Arc<String>, lang: Lang, salt: &str| {
         egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(2, 6)).show(ui, |ui| {
@@ -307,6 +368,11 @@ fn body(ui: &mut Ui, app: &mut AppState, tab: u64, v: &mut ViewState, resp: &Res
             if v.show_find { v.find = find; }
         });
     };
+    if let Some(t) = filtered {
+        if t.is_empty() { widgets::empty_state(ui, Icon::Search, "Nothing matches", "The expression found no value in this response."); }
+        else { text_view(ui, v, &t, if t.trim_start().starts_with('<') { Lang::Xml } else { Lang::Json }, "filtered"); }
+        return;
+    }
     match v.mode {
         Mode::Pretty if binary => image_or_binary(ui, app, v, resp),
         Mode::Pretty => {
@@ -350,6 +416,44 @@ fn body(ui: &mut Ui, app: &mut AppState, tab: u64, v: &mut ViewState, resp: &Res
                 text_view(ui, v, &t, Lang::Text, "preview");
             }
         }
+    }
+}
+
+/// The filter box. Returns the text to show instead of the body, once the expression has been applied.
+fn filter_bar(ui: &mut Ui, app: &mut AppState, tab: u64, v: &mut ViewState, resp: &Response, lang: Lang) -> Option<Arc<String>> {
+    let p = pal(ui.ctx());
+    let json = lang == Lang::Json;
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 40.0).max(120.0);
+        ui.add(egui::TextEdit::singleline(&mut v.filter).id(egui::Id::unique(("response-filter", tab))).font(theme::mono(12.5)).desired_width(width).margin(egui::Margin::symmetric(9, 5))
+            .hint_text(if json { "JSONPath, such as $.data[*].id" } else { "XPath, such as //item/name" }));
+        let help = ui.add_sized(vec2(28.0, 26.0), egui::Button::new(RichText::new("?").size(12.5).color(p.dim)));
+        help.on_hover_ui(|ui| {
+            ui.set_max_width(360.0);
+            ui.label(theme::semibold(if json { "JSONPath" } else { "XPath" }));
+            let lines: &[&str] = if json { &["$.data[0]          first item", "$.data[*].id       every id", "$..name            every name, at any depth", "$.data[?@.paid == true]", "data.0.id          a plain path works too"] }
+                else { &["//item             every item", "//item[1]/name     name of the first item", "//item/@id         an attribute", "count(//item)      how many"] };
+            for l in lines { ui.label(RichText::new(*l).monospace().size(12.0)); }
+        });
+    });
+    let query = v.filter.trim().to_string();
+    if query.is_empty() { v.filtered = None; return None; }
+    if v.filtered.as_ref().is_none_or(|x| x.0 != query) && !v.filtering {
+        v.filtering = true;
+        let (body, mime) = (resp.body.clone(), content_type(resp));
+        let sent = resp.body.as_ptr() as usize;
+        app.bg.blocking(move || { let out = packet_engine::declare::filter(&query, &body, &mime).map(Arc::new).map_err(|e| format!("{e:#}")); (query, out) }, move |app, (query, out)| {
+            if let Some(r) = app.request_tab_mut(tab) {
+                r.view.filtering = false;
+                // A newer response makes this result stale; the next frame filters again.
+                if r.result.as_ref().and_then(|x| x.response.as_ref()).is_some_and(|x| x.body.as_ptr() as usize == sent) { r.view.filtered = Some((query, out)); }
+            }
+        });
+    }
+    match &v.filtered {
+        Some((_, Ok(t))) => Some(t.clone()),
+        Some((_, Err(e))) => { ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.error)).wrap()); None }
+        None => { ui.spinner(); None }
     }
 }
 
@@ -452,22 +556,24 @@ pub fn grid(ui: &mut Ui, id: &str, headers: &[&str], rows: Vec<Vec<String>>) {
 }
 
 fn tests(ui: &mut Ui, tests: &[TestResult]) {
+    if tests.is_empty() { widgets::empty_state(ui, Icon::Check, "No tests", "Add checks on the Checks tab, or pm.test(…) calls to the post-response script."); return; }
+    egui::ScrollArea::vertical().id_salt("tests").auto_shrink(false).show(ui, |ui| test_rows(ui, tests));
+}
+
+fn test_rows(ui: &mut Ui, tests: &[TestResult]) {
     let p = pal(ui.ctx());
-    if tests.is_empty() { widgets::empty_state(ui, Icon::Check, "No tests", "Add pm.test(…) calls to the post-response script."); return; }
     let id = egui::Id::unique("test-filter");
     let mut filter: u8 = ui.data(|d| d.get_temp(id)).unwrap_or(0);
     widgets::segmented(ui, &mut filter, &[(0, "All"), (1, "Passed"), (2, "Failed"), (3, "Skipped")]);
     ui.data_mut(|d| d.insert_temp(id, filter));
-    egui::ScrollArea::vertical().id_salt("tests").auto_shrink(false).show(ui, |ui| {
-        for t in tests.iter().filter(|t| match filter { 1 => t.passed, 2 => !t.passed && !t.skipped, 3 => t.skipped, _ => true }) {
-            ui.horizontal(|ui| {
-                let (label, c) = if t.skipped { ("SKIP", p.faint) } else if t.passed { ("PASS", p.success) } else { ("FAIL", p.error) };
-                widgets::chip(ui, label, c);
-                ui.label(&t.name);
-                if let Some(e) = &t.error { ui.add(egui::Label::new(RichText::new(e).color(p.dim).size(12.0)).wrap().selectable(true)); }
-            });
-        }
-    });
+    for t in tests.iter().filter(|t| match filter { 1 => t.passed, 2 => !t.passed && !t.skipped, 3 => t.skipped, _ => true }) {
+        ui.horizontal(|ui| {
+            let (label, c) = if t.skipped { ("SKIP", p.faint) } else if t.passed { ("PASS", p.success) } else { ("FAIL", p.error) };
+            widgets::chip(ui, label, c);
+            ui.label(&t.name);
+            if let Some(e) = &t.error { ui.add(egui::Label::new(RichText::new(e).color(p.dim).size(12.0)).wrap().selectable(true)); }
+        });
+    }
 }
 
 fn waterfall(ui: &mut Ui, t: &Timings, width: f32) {

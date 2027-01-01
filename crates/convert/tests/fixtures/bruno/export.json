@@ -1,0 +1,7 @@
+{"version":"1","name":"From JSON","items":[
+ {"type":"graphql-request","name":"Q","seq":1,"request":{"url":"https://a.test/graphql","method":"POST","headers":[],"params":[],"body":{"mode":"graphql","graphql":{"query":"{ me }","variables":"{}"}},"auth":{"mode":"awsv4","awsv4":{"accessKeyId":"AK","secretAccessKey":"{{sk}}","region":"eu","service":"x","sessionToken":"","profileName":"dev"}}}},
+ {"type":"grpc-request","name":"G","seq":2,"request":{"url":"grpcs://a.test:443","method":"/pkg.Svc/Do","methodType":"unary","protoPath":"svc.proto","headers":[{"name":"x-id","value":"1","enabled":true}],"auth":{"mode":"wsse","wsse":{"username":"u","password":"p"}},"body":{"mode":"grpc","grpc":[{"name":"m","content":"{}"}]}}},
+ {"type":"ws-request","name":"W","seq":3,"request":{"url":"wss://a.test/s","headers":[{"name":"Sec-WebSocket-Protocol","value":"v1","enabled":true}],"auth":{"mode":"none"},"body":{"mode":"ws","ws":[{"name":"message 1","type":"json","content":"{\"hi\":1}"}]}}},
+ {"type":"js","name":"helpers.js","fileContent":"x"}
+],"environments":[{"name":"Dev","variables":[{"name":"a","value":"1","enabled":true,"secret":false,"type":"text"}]}],
+ "root":{"request":{"auth":{"mode":"none"}}},"brunoConfig":{"presets":{"requestType":"http"}}}

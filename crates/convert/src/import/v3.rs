@@ -133,6 +133,8 @@ fn request(name: &str, v: &Value, w: &mut Vec<String>) -> Request {
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_TOTAL: u64 = 128 << 20;
+/// Text compresses well, but not this well; beyond it the archive is a bomb.
+const MAX_RATIO: u64 = 200;
 
 /// Entries are only read into memory; nothing is extracted to disk.
 pub fn zip(name: &str, bytes: &[u8]) -> Result<Imported> {
@@ -140,34 +142,61 @@ pub fn zip(name: &str, bytes: &[u8]) -> Result<Imported> {
     if z.len() > MAX_ENTRIES {
         bail!("zip has too many entries");
     }
-    let mut files = IndexMap::new();
+    let mut contents = IndexMap::new();
     let mut warnings = vec![];
     let mut total = 0u64;
+    let limit = MAX_TOTAL.min((bytes.len() as u64).saturating_mul(MAX_RATIO).max(8 << 20));
     for i in 0..z.len() {
         let f = z.by_index(i).map_err(|e| anyhow!("invalid zip entry: {e}"))?;
         if f.is_dir() {
             continue;
         }
         let path = f.name().map_err(|e| anyhow!("invalid zip entry name: {e}"))?.replace('\\', "/");
-        if path.starts_with("__MACOSX/") || path.ends_with(".DS_Store") {
+        let path = path.strip_prefix("./").unwrap_or(&path).to_owned();
+        if path.starts_with("__MACOSX/") || path.ends_with(".DS_Store") || path.split('/').any(|p| p == ".git" || p == "node_modules") {
+            continue;
+        }
+        if path.starts_with('/') || path.split('/').any(|p| p == ".." || p.ends_with(':')) {
+            warnings.push(format!("{path}: unsafe path skipped"));
+            continue;
+        }
+        // a symlink entry holds its target, not content
+        if f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            warnings.push(format!("{path}: symbolic link skipped"));
+            continue;
+        }
+        if path == ".env" || path.ends_with("/.env") {
+            contents.insert(path, String::new());
             continue;
         }
         let mut buf = Vec::new();
-        f.take(MAX_TOTAL - total + 1).read_to_end(&mut buf).map_err(|e| anyhow!("cannot read {path}: {e}"))?;
+        f.take(limit - total + 1).read_to_end(&mut buf).map_err(|e| anyhow!("cannot read {path}: {e}"))?;
         total += buf.len() as u64;
-        if total > MAX_TOTAL {
-            bail!("zip contents are too large");
+        if total > limit {
+            bail!("zip contents are too large for the archive (possible zip bomb)");
         }
         match String::from_utf8(buf) {
-            Ok(t) => { files.insert(path, t); }
+            Ok(t) => { contents.insert(path, t); }
             Err(_) => warnings.push(format!("{path}: binary file skipped")),
         }
     }
-    let yaml_tree = files.keys().any(|p| p.ends_with(".request.yaml") || p.ends_with(".resources/definition.yaml"));
-    if yaml_tree {
+    files(name, contents, warnings).map(|mut i| {
+        if i.format == "files" {
+            i.format = "zip".into();
+        }
+        i
+    })
+}
+
+/// A set of text files, keyed by relative path: a collection folder or several exports.
+pub fn files(name: &str, files: IndexMap<String, String>, warnings: Vec<String>) -> Result<Imported> {
+    if super::bruno::is_folder(&files) || files.keys().any(|p| p == "workspace.yml" || p.ends_with("/workspace.yml")) {
+        return super::bruno::folder(name, &files, warnings);
+    }
+    if files.keys().any(|p| p.ends_with(".request.yaml") || p.ends_with(".resources/definition.yaml")) {
         return tree(name, &files, warnings);
     }
-    let mut out = Imported::new("zip");
+    let mut out = Imported::new("files");
     out.warnings = warnings;
     for (path, text) in &files {
         match super::import(path, text) {
@@ -181,7 +210,7 @@ pub fn zip(name: &str, bytes: &[u8]) -> Result<Imported> {
         }
     }
     if out.collections.is_empty() && out.environments.is_empty() && out.globals.is_empty() {
-        bail!("nothing importable was found in the zip");
+        bail!("nothing importable was found");
     }
     Ok(out)
 }

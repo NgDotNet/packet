@@ -1,5 +1,5 @@
 //! Left column: what to run and how.
-use super::{Run, Saved, State, StepView};
+use super::{Run, Saved, State, StepView, options};
 use crate::{state::AppState, theme::{self, pal}, views::pagekit as kit, widgets::{self, Icon, icons}};
 use packet_core::{Item, Response, TestResult};
 use packet_engine::{SendResult, runner};
@@ -11,7 +11,7 @@ pub fn actions(ui: &mut Ui, app: &mut AppState, s: &mut State) {
         let label = if s.run.as_ref().is_some_and(Run::paused) { "Resume" } else { "Pause" };
         if widgets::secondary(ui, label).clicked() { s.toggle_pause(); }
     } else {
-        let n = s.picks(app).iter().filter(|p| p.1).count();
+        let n = s.planned(app).len();
         ui.add_enabled_ui(n > 0, |ui| {
             if widgets::button(ui, widgets::Kind::Primary, Some(Icon::Runner), &format!("Run {n} request{}", if n == 1 { "" } else { "s" })).clicked() { s.start(app); }
         });
@@ -20,7 +20,7 @@ pub fn actions(ui: &mut Ui, app: &mut AppState, s: &mut State) {
 
 pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
     egui::ScrollArea::vertical().id_salt("runner-config").auto_shrink(false).show(ui, |ui| {
-        kit::field(ui, "Collection", |ui| if kit::collection_combo(ui, app, "runner-collection", &mut s.cfg.collection) { s.cfg.folder = None; });
+        kit::field(ui, "Collection", |ui| if kit::collection_combo(ui, app, "runner-collection", &mut s.cfg.collection) { s.cfg.folder = None; s.cfg.tags_include.clear(); s.cfg.tags_exclude.clear(); s.cfg.collection_env = "@active".into(); });
         let folders = app.collection(&s.cfg.collection).map(kit::folders).unwrap_or_default();
         if !folders.is_empty() {
             kit::field(ui, "Folder", |ui| {
@@ -33,7 +33,9 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
             });
         }
         kit::field(ui, "Environment", |ui| kit::env_combo(ui, app, "runner-env", &mut s.cfg.env));
+        options::collection_env(ui, app, s);
         requests(ui, app, s);
+        options::tags(ui, app, s);
         ui.add_space(6.0);
         widgets::caption(ui, "Run settings");
         kit::number(ui, "Iterations", &mut s.cfg.iterations, 1..=10_000, "");
@@ -43,6 +45,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
         ui.checkbox(&mut s.cfg.stop_on_failure, "Stop on first failure");
         ui.checkbox(&mut s.cfg.persist_variables, "Keep variable values after the run");
         ui.checkbox(&mut s.cfg.save_responses, "Keep response bodies");
+        options::report_details(ui, s);
         ui.checkbox(&mut s.cfg.use_cookies, "Use stored cookies");
         ui.add_enabled(s.cfg.use_cookies, egui::Checkbox::new(&mut s.cfg.save_cookies, "Save cookies after the run"));
     });
@@ -160,7 +163,7 @@ pub fn demo(app: &mut AppState) {
             let url = format!("https://api.staging.example.com{path}");
             let body = format!("{{\n  \"id\": \"ord_1004\",\n  \"status\": \"{}\",\n  \"total\": 2598,\n  \"currency\": \"EUR\"\n}}", if fail { "locked" } else { "open" });
             let response = (!skip).then(|| Response { status, reason: if fail { "Conflict".into() } else { "OK".into() }, body: body.clone().into_bytes(), headers: vec![packet_core::KeyValue::new("content-type", "application/json")], timings: packet_core::Timings { total_ms: ms, ..Default::default() }, ..Default::default() });
-            report.steps.push(runner::Step { iteration: it, name: name.to_string(), method: method.to_string(), url: url.clone(), status: if skip { 0 } else { status }, ms: if skip { 0.0 } else { ms }, bytes: body.len() as u64, tests: tests.clone(), error: None });
+            report.steps.push(runner::Step { iteration: it, name: name.to_string(), method: method.to_string(), url: url.clone(), status: if skip { 0 } else { status }, ms: if skip { 0.0 } else { ms }, bytes: body.len() as u64, tests: tests.clone(), ..Default::default() });
             let mut result = SendResult { response, tests, skipped: skip, ..Default::default() };
             result.request.method = method.to_string();
             result.request.url = url;

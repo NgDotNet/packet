@@ -19,18 +19,18 @@ No account. No cloud. No telemetry. No run limits.
 
 </div>
 
-Packet is a local-first API client and API testing tool for developers who want their requests, tests and secrets to stay on their own machine. It is a native Rust app, not a browser in a window: about 32 MB, with nothing to sign in to.
+Packet is a local-first API client and API testing tool for developers who want their requests, tests and secrets to stay on their own machine. It is a native Rust app, not a browser in a window: about 34 MB, with nothing to sign in to.
 
 ## Why Packet?
 
 | Benefit | What it means |
 |---|---|
-| 🔒 **Private by design** | Collections are plain JSON files on your disk. Packet talks only to the servers you point it at. |
+| 🔒 **Private by design** | Collections are readable files on your disk, and secret values are encrypted outside them. Packet talks only to the servers you point it at. |
 | 🚫 **No login, no paywall** | Collection runs, load tests, mock servers and monitors are unlimited, because they run on your machine. |
 | ⚡ **Native and light** | Rust from the HTTP engine to the interface. No Electron. |
 | 🧰 **One tool, many protocols** | HTTP, GraphQL, gRPC, WebSocket, Socket.IO, SSE, MQTT, Kafka, MCP and AI model requests. |
 | 🧪 **Your scripts still work** | The familiar `pm.*` API, `pm.test`, `pm.expect` and collection v2.1 import and export. |
-| 🌿 **Git-friendly** | Version, diff and commit your API collections like code. |
+| 🌿 **Git-friendly** | One readable YAML file per request, so changes are easy to review and merge. |
 
 ## Install
 
@@ -105,7 +105,9 @@ Serve saved examples on localhost, then add latency, rate limits, random failure
 
 - **HTTP/1.1 and HTTP/2** with every body type, cookies, proxies, client certificates and a real DNS / TCP / TLS / download timing breakdown
 - **Authentication:** OAuth 2.0 (with PKCE and auto-refresh), OAuth 1.0, JWT, AWS Signature v4, Digest, NTLM, Hawk, Akamai EdgeGrid, ASAP, API key, Basic and Bearer
-- **Variables:** environments, globals, nested variables and 117 dynamic values such as `{{$guid}}`
+- **Variables:** workspace and collection environments with inheritance and colours, folder and request variables, `.env` files, values asked for when sending (`{{?Code}}`) and 117 dynamic values such as `{{$guid}}`
+- **Checks without code:** compare status, headers, time or body values with 28 conditions, and save response values to variables
+- **Response filter** with JSONPath or XPath
 - **Code snippets** for 34 targets, including cURL, Python, JavaScript, Go, Java, C#, PHP, Ruby, Rust and Swift
 
 ### AI assistant, with your own key
@@ -120,24 +122,29 @@ Writes tests, explains responses and edits requests. It asks before it sends or 
 
 | Area | What you can do |
 |---|---|
-| **OpenAPI** | Edit specs, lint them, generate collections, detect drift |
+| **OpenAPI** | Edit specs, lint them, generate collections, and review and apply spec changes while keeping your edits |
+| **Mock rules** | Choose a response by header, query, path or body, and see why it was chosen |
 | **Encrypted vault** | AES-256-GCM secrets, limited to the hosts you allow |
+| **Secret managers** | HashiCorp Vault, AWS, Azure, Google Cloud and 1Password Connect |
+| **Git** | Clone, branches, stash, history, request history and merge conflicts |
 | **MCP** | Test MCP servers, or expose your collections as MCP tools |
 | **Monitors** | Scheduled runs with failure alerts while the app is open |
 | **Traffic** | Capture proxy and webhook listener |
 | **Data** | SQL over CSV, JSON, Excel and SQLite |
-| **Workspace** | Secret scanner, API docs export, Git panel and 11 colour themes |
+| **Workspace** | Secret scanner, API docs export, ZIP backup, custom shortcuts and 11 colour themes |
 
 ## Switching from Postman, Insomnia or Bruno
 
 | Coming from | How to bring your work over |
 |---|---|
 | **Postman** | Export a collection (v1, v2.0 or v2.1), environment or data dump, then drop it on **Import** |
-| **Insomnia** | Export as HAR or OpenAPI, then import. There is no direct Insomnia import yet |
-| **Bruno** | Export as a Postman collection, then import. `.bru` files are not read directly yet |
+| **Insomnia** | Import a v4 (JSON) or v5 (YAML) export |
+| **Bruno** | Import a collection folder (`.bru` or YAML), a ZIP or a JSON export. Common script calls are translated; the rest are listed as warnings |
 | **Anything else** | cURL, OpenAPI 3 / Swagger 2, HAR, GraphQL SDL, WSDL, RAML, `.proto` and `.http` files |
 
-You can leave just as easily: export to collection v2.1 or OpenAPI at any time.
+You can also import from a web address or a Git repository.
+
+You can leave just as easily: export to Postman v2.1, Bruno (JSON, folder or ZIP), OpenCollection YAML or OpenAPI at any time. Packet lists anything the chosen format cannot hold.
 
 ## Command line
 
@@ -152,6 +159,12 @@ packet-cli perf api.json --profile ramp-up --peak-vu 50 -d 2m --pass-if "less_th
 
 # Serve saved examples as a mock API
 packet-cli mock api.json --port 4010
+
+# Run only the smoke tests, and answer a prompt
+packet-cli run api.json --tags smoke --prompt "Code=1234"
+
+# Export to Bruno
+packet-cli export api.json -f bruno -o api.bruno.json
 
 # Lint an OpenAPI file
 packet-cli lint openapi.yaml
@@ -182,13 +195,19 @@ Most of them. The main `pm.*` API is covered and older `postman.*` commands stil
 <details>
 <summary><b>Where is my data stored?</b></summary>
 
-In your system's app-data folder as plain JSON; set `PACKET_HOME` to move it. Keep real credentials in the vault: variables marked *secret* are hidden on screen but saved as plain text.
+In your system's app-data folder, with one YAML file per request; set `PACKET_HOME` to move it. Variables marked *secret* are encrypted outside the workspace, with the key in your system keychain. Passwords and tokens typed straight into a request are saved as written, so use a secret variable or the vault for those.
+</details>
+
+<details>
+<summary><b>What happens to workspaces from Packet 0.1?</b></summary>
+
+Packet asks before converting them to one file per request. The originals are kept in the workspace's `backup` folder, and you can undo the conversion under Settings > Data or with `packet-cli convert --undo`. Older versions cannot read converted workspaces. The backup holds secret values in plain text, so delete it once you no longer need it.
 </details>
 
 <details>
 <summary><b>What is missing?</b></summary>
 
-Team workspaces, a visual flow builder, a built-in terminal and auto-update. HTML previews open in your browser. Kafka, Postgres and MySQL support is written but has not been tested against real servers.
+Team workspaces, a visual flow builder, a built-in terminal and automatic installation of updates (an optional check is under Settings). HTML previews open in your browser. Kafka, Postgres, MySQL and the secret managers have not been tested against real servers.
 </details>
 
 ## Project layout

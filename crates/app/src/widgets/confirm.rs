@@ -26,7 +26,7 @@ pub fn show(ctx: &egui::Context, app: &mut AppState) {
     let Some(c) = &app.confirm else { return };
     let p = pal(ctx);
     let (mut ok, mut alt, mut cancel) = (false, false, false);
-    let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("confirm")).frame(crate::views::dialogs::frame(ctx)).show(ctx, |ui| {
         ui.set_width(380.0);
         ui.label(theme::semibold(&c.title).size(16.0));
         ui.add_space(6.0);

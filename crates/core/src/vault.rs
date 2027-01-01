@@ -62,10 +62,11 @@ impl Vault {
         file.data = B64.encode(sealed);
         crate::store::write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?)
     }
-    /// Secrets allowed for `host`, for `Scopes::vault`. App-internal `ai:<provider>` keys are never
-    /// included: an imported collection could otherwise send them anywhere via `{{vault:ai:…}}`.
+    /// Secrets allowed for `host`, for `Scopes::vault`. App-internal `ai:<provider>` keys and `sm:<name>`
+    /// secret-manager credentials are never included: an imported collection could otherwise send them
+    /// anywhere via `{{vault:ai:…}}`.
     pub fn for_host(&self, host: &str) -> crate::vars::Map {
-        self.secrets.iter().filter(|s| s.enabled && !s.name.starts_with("ai:") && s.allows(host)).map(|s| (s.name.clone(), s.value.clone())).collect()
+        self.secrets.iter().filter(|s| s.enabled && !s.name.starts_with("ai:") && !s.name.starts_with("sm:") && s.allows(host)).map(|s| (s.name.clone(), s.value.clone())).collect()
     }
     /// Remembers the passphrase of this vault in the OS keychain.
     pub fn keychain_store(path: &Path, passphrase: &str) -> anyhow::Result<()> { Ok(keychain_entry(path)?.set_password(passphrase)?) }
@@ -147,7 +148,7 @@ mod tests {
     #[test] fn ai_keys_never_reach_requests() {
         let secret = |n: &str| Secret { name: n.into(), value: "v".into(), domains: vec![], enabled: true };
         let mut v = Vault::unlock(&std::env::temp_dir().join(format!("bm-vault-{}", uuid::Uuid::new_v4().simple())), "p").unwrap();
-        v.secrets = vec![secret("ai:anthropic"), secret("plain")];
+        v.secrets = vec![secret("ai:anthropic"), secret("sm:prod"), secret("plain")];
         assert_eq!(v.for_host("example.com").keys().collect::<Vec<_>>(), ["plain"]);
         let _ = std::fs::remove_file(&v.path);
     }

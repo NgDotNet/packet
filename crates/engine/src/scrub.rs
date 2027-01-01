@@ -66,17 +66,32 @@ pub fn body(text: String) -> String {
     }
 }
 
-pub struct Scrubber { known: Vec<String> }
+/// Values of every variable marked secret (or named like a credential), wherever the workspace defines it.
+pub(crate) fn secret_variables(ws: &Workspace) -> Vec<String> {
+    fn items<'a>(list: &'a [Item], out: &mut Vec<&'a Variable>) {
+        for i in list { match i { Item::Request(r) => out.extend(&r.variables), Item::Folder(f) => { out.extend(&f.variables); items(&f.items, out); } } }
+    }
+    let mut all: Vec<&Variable> = ws.environments.iter().flat_map(|e| &e.variables).chain(&ws.globals).collect();
+    for c in &ws.collections {
+        all.extend(c.variables.iter().chain(c.environments.iter().flat_map(|e| &e.variables)));
+        items(&c.items, &mut all);
+    }
+    all.into_iter().filter(|v| v.secret || sensitive(&v.key)).flat_map(|v| [v.value.clone(), v.initial.clone()]).filter(|v| !v.is_empty()).collect()
+}
+
+pub struct Scrubber { known: Vec<String>, sends: Arc<send::State> }
 impl Scrubber {
     pub fn new(e: &Engine, ws: &Workspace) -> Self {
-        let mut raw: Vec<String> = ws.environments.iter().flat_map(|e| &e.variables).chain(&ws.globals).chain(ws.collections.iter().flat_map(|c| &c.variables))
-            .filter(|v| v.secret || sensitive(&v.key)).flat_map(|v| [v.value.clone(), v.initial.clone()]).collect();
+        let mut raw = secret_variables(ws);
+        // `.env` files exist to keep secrets out of collections.
+        raw.extend(ws.dotenv.values().chain(ws.collection_dotenv.values().flat_map(|m| m.values())).cloned());
+        raw.extend(e.state.seen());
         if let Some(v) = e.vault.lock().as_ref() { raw.extend(v.secrets.iter().map(|s| s.value.clone())); }
         raw.extend(ws.cookies.iter().map(|c| c.value.clone()));
         raw.extend(e.client.jar.0.read().iter().map(|c| c.value.clone()));
         // Credentials typed straight into requests, folders and collections.
         for c in &ws.collections { if let Ok(v) = serde_json::to_value(c) { literals(&v, &mut raw); } }
-        let mut s = Self { known: vec![] };
+        let mut s = Self { known: vec![], sends: e.state.clone() };
         s.add(raw);
         s
     }
@@ -84,6 +99,7 @@ impl Scrubber {
     pub(crate) fn add_result(&mut self, r: &SendResult) {
         let scopes = [&r.scopes.local, &r.scopes.data, &r.scopes.environment, &r.scopes.collection, &r.scopes.globals];
         let mut raw: Vec<String> = scopes.into_iter().flatten().filter(|(k, _)| sensitive(k)).map(|(_, v)| v.clone()).collect();
+        raw.extend(self.sends.seen());
         if let Some(t) = &r.token { raw.extend([t.access_token.clone(), t.refresh_token.clone(), t.id_token.clone()]); }
         // The request as the scripts left it.
         if let Ok(v) = serde_json::to_value(&r.request) { literals(&v, &mut raw); }

@@ -20,6 +20,11 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, e: &mut EnvTab) {
             }
         });
     });
+    if !globals {
+        let mut all = app.ws.environments.clone();
+        if let Some(x) = all.iter_mut().find(|x| x.id == e.draft.id) { *x = e.draft.clone(); }
+        crate::views::envtools::settings(ui, &mut e.draft, &all);
+    }
     widgets::hint(ui, "The current value is used when sending. The initial value is what gets shared or exported.");
     ui.horizontal(|ui| {
         if widgets::secondary(ui, "Persist all").on_hover_text("Copy current values into initial values").clicked() { for v in &mut e.draft.variables { v.initial = v.value.clone(); } }
@@ -28,5 +33,6 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, e: &mut EnvTab) {
     ui.add_space(4.0);
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         Table::new(egui::Id::unique(("env", &e.draft.id))).vars(&vars).key_label("Variable").show_tight(ui, &mut e.draft.variables);
+        if !globals { crate::views::envtools::inherited(ui, &e.draft, &app.ws.environments); }
     });
 }

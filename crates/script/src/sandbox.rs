@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use rquickjs::{Context, Ctx, Function, Object, Runtime, Value, context::EvalOptions};
 use serde_json::{Value as Json, json};
 use packet_core::{vars::Map, *};
-use crate::{Host, Input, Output, Phase, native::{Calls, Native}};
+use crate::{Host, Input, Output, Phase, ScriptError, native::{Calls, Native}};
 
 const SOURCES: &[(&str, &str)] = &[
     ("core.js", include_str!("js/core.js")),
@@ -69,7 +69,7 @@ fn drive(input: &Input, limits: &Arc<Limits>, native: &Arc<Native>, replies: &Re
         // Sloppy mode, like the scripts were written for; the first line keeps user line numbers off by one only.
         let wrapped = format!("__bm.run(async function () {{\n{}\n}});", input.code);
         // A failure here (syntax error, interrupt) must not lose what already happened.
-        Ok(eval(&ctx, &wrapped))
+        Ok(eval_as(&ctx, &wrapped, Some(USER_FILE)))
     })?;
 
     let result = ran.and_then(|()| event_loop(&context, limits, native, replies));
@@ -77,6 +77,9 @@ fn drive(input: &Input, limits: &Arc<Limits>, native: &Arc<Native>, replies: &Re
         output.error = Some(TIMEOUT_MESSAGE.into());
     } else if let Err(e) = &result {
         output.error = Some(format!("{e:#}"));
+        if let Some(at) = e.downcast_ref::<Located>() {
+            output.errors.push(ScriptError { line: at.line, column: at.column, message: at.message.clone(), test: None, ..Default::default() });
+        }
     }
 
     // Results are still wanted after a failure, so give the collection step its own budget.
@@ -128,9 +131,22 @@ fn bm_function<'js>(ctx: &Ctx<'js>, name: &str) -> anyhow::Result<Function<'js>>
     Ok(bm.get(name)?)
 }
 
-fn eval(ctx: &Ctx<'_>, source: &str) -> anyhow::Result<()> {
+const USER_FILE: &str = "user_script";
+
+/// An error with a position in the user's code.
+#[derive(Debug)]
+struct Located { line: u32, column: u32, message: String }
+impl std::fmt::Display for Located {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} (line {}:{})", self.message, self.line, self.column) }
+}
+impl std::error::Error for Located {}
+
+fn eval(ctx: &Ctx<'_>, source: &str) -> anyhow::Result<()> { eval_as(ctx, source, None) }
+
+fn eval_as(ctx: &Ctx<'_>, source: &str, filename: Option<&str>) -> anyhow::Result<()> {
     let mut options = EvalOptions::default();
     options.strict = false;
+    options.filename = filename.map(str::to_owned);
     ctx.eval_with_options::<(), _>(source, options).map_err(|e| js_error(ctx, e))
 }
 
@@ -140,10 +156,13 @@ fn js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> anyhow::Error {
     let Some(object) = value.as_object() else { return anyhow!("Error: {:?}", value.as_string().and_then(|s| s.to_string().ok()).unwrap_or_default()) };
     let text = |k: &str| object.get::<_, Option<String>>(k).ok().flatten().unwrap_or_default();
     let (name, message, stack) = (text("name"), text("message"), text("stack"));
+    let message = format!("{}: {message}", if name.is_empty() { "Error" } else { &name });
     // The wrapper adds one line in front of the user's code.
-    let line = stack.split("eval_script:").nth(1).and_then(|s| s.split([':', ')', '\n']).next()).and_then(|s| s.parse::<u32>().ok()).filter(|n| *n > 1);
-    let at = match line { Some(n) if name == "SyntaxError" => format!(" (line {})", n - 1), _ => String::new() };
-    anyhow!("{}: {message}{at}", if name.is_empty() { "Error" } else { &name })
+    let at = stack.split("user_script:").nth(1).and_then(|s| {
+        let mut parts = s.split([':', ')', '\n']).map(|p| p.parse::<u32>().ok());
+        Some((parts.next()??.checked_sub(1).filter(|n| *n > 0)?, parts.next().flatten().unwrap_or(1)))
+    });
+    match at { Some((line, column)) => Located { line, column, message }.into(), None => anyhow!(message) }
 }
 
 fn pairs(m: &Map) -> Json { m.iter().map(|(k, v)| json!([k, v])).collect() }
@@ -171,7 +190,7 @@ fn init_payload(input: &Input) -> Json {
             "requestName": input.info.request_name, "requestId": input.info.request_id,
             "environmentName": input.info.environment_name, "iteration": input.info.iteration, "iterationCount": input.info.iteration_count, "location": input.info.location,
         },
-        "scopes": { "local": pairs(&s.local), "data": pairs(&s.data), "environment": pairs(&s.environment), "collection": pairs(&s.collection), "globals": pairs(&s.globals) },
+        "scopes": { "request": pairs(&s.request), "folder": pairs(&s.folder), "local": pairs(&s.local), "data": pairs(&s.data), "environment": pairs(&s.environment), "collection": pairs(&s.collection), "globals": pairs(&s.globals) },
         "packages": input.packages,
     })
 }
@@ -184,9 +203,14 @@ struct Finished {
     legacy_tests: Vec<(String, bool)>,
     next: Option<Next>,
     skip: bool,
+    stop: bool,
     visualizer: Option<Visualizer>,
     error: Option<String>,
+    #[serde(rename = "errorAt")]
+    error_at: Option<ErrorAt>,
 }
+#[derive(serde::Deserialize)]
+struct ErrorAt { line: u32, column: u32, message: String }
 #[derive(serde::Deserialize)]
 struct Next { value: Option<String> }
 #[derive(serde::Deserialize)]
@@ -199,7 +223,11 @@ fn apply(input: &Input, mut finished: Finished, output: &mut Output) -> anyhow::
     }
     output.next_request = finished.next.map(|n| n.value);
     output.skip_request = finished.skip;
-    if output.error.is_none() { output.error = finished.error; }
+    output.stop_run = finished.stop;
+    if output.error.is_none() {
+        output.error = finished.error;
+        if let Some(at) = finished.error_at { output.errors.push(ScriptError { line: at.line, column: at.column, message: at.message, ..Default::default() }); }
+    }
     output.tests.extend(finished.legacy_tests.into_iter().map(|(name, passed)| TestResult {
         name, passed, skipped: false, error: (!passed).then(|| "AssertionError: expected false to be truthy".into()),
     }));

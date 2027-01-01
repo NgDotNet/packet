@@ -9,12 +9,28 @@ struct Ctx<'a> {
     types: &'a Value,
     warnings: Vec<String>,
     budget: usize,
+    /// Text copied out of the document: one example can be referred to any number of times.
+    bytes: usize,
+    requests: usize,
 }
 
 impl Ctx<'_> {
     fn warn(&mut self, m: String) {
         if !self.warnings.contains(&m) && self.warnings.len() < 500 {
             self.warnings.push(m);
+        }
+    }
+    fn copy(&mut self, v: &Value) -> Value {
+        match self.bytes.checked_sub(weight(v, self.bytes)) {
+            Some(left) => {
+                self.bytes = left;
+                v.clone()
+            }
+            None => {
+                self.bytes = 0;
+                self.warn("some examples were left out (document expands too far)".into());
+                Value::Null
+            }
         }
     }
     /// Turns a RAML type declaration into an example value.
@@ -24,13 +40,13 @@ impl Ctx<'_> {
         }
         self.budget -= 1;
         if let Some(e) = decl.get("example") {
-            return e.get("value").unwrap_or(e).clone();
+            return self.copy(e.get("value").unwrap_or(e));
         }
         if let Some(e) = decl.get("examples").and_then(Value::as_object).and_then(|o| o.values().next()) {
-            return e.get("value").unwrap_or(e).clone();
+            return self.copy(e.get("value").unwrap_or(e));
         }
         if let Some(d) = decl.get("default").or_else(|| decl.get("enum").and_then(|e| e.get(0))) {
-            return d.clone();
+            return self.copy(d);
         }
         let props = decl.get("properties").and_then(Value::as_object);
         let ty = match decl {
@@ -51,8 +67,8 @@ impl Ctx<'_> {
             "integer" => json!(0),
             "boolean" => json!(true),
             "array" => {
-                let i = decl.get("items").cloned().unwrap_or(json!("string"));
-                json!([self.example(&i, depth + 1)])
+                let default = json!("string");
+                json!([self.example(decl.get("items").unwrap_or(&default), depth + 1)])
             }
             "date-only" => json!("2024-01-01"),
             "datetime" => json!("2024-01-01T00:00:00Z"),
@@ -60,12 +76,13 @@ impl Ctx<'_> {
             other => {
                 let mut o = Map::new();
                 if other != "object" {
-                    match self.types.get(other).cloned() {
+                    let types = self.types;
+                    match types.get(other) {
                         Some(t) => {
-                            if let Value::Object(base) = self.example(&t, depth + 1) {
+                            if let Value::Object(base) = self.example(t, depth + 1) {
                                 o = base;
                             } else if props.is_none() {
-                                return self.example(&t, depth + 1);
+                                return self.example(t, depth + 1);
                             }
                         }
                         None => self.warn(format!("unknown RAML type `{other}`")),
@@ -80,7 +97,7 @@ impl Ctx<'_> {
     }
     fn rows(&mut self, decl: Option<&Value>) -> Vec<KeyValue> {
         let mut out = vec![];
-        for (k, v) in decl.and_then(Value::as_object).into_iter().flatten() {
+        for (k, v) in decl.and_then(Value::as_object).into_iter().flatten().take(500) {
             let optional = k.ends_with('?') || v.get("required") == Some(&Value::Bool(false));
             let value = match self.example(v, 0) { Value::Null => String::new(), x => scalar(&x) };
             out.push(KeyValue { enabled: !optional, key: k.trim_end_matches('?').into(), value, description: st(v, "description") });
@@ -105,12 +122,17 @@ fn walk(ctx: &mut Ctx, c: &mut Collection, node: &Value, path: &str, uri_params:
     }
     let mut params = uri_params.to_vec();
     params.extend(ctx.rows(node.get("uriParameters")));
+    params.truncate(100);
     for (key, val) in node.as_object().into_iter().flatten() {
         if key.starts_with('/') {
             let mut f = folders.to_vec();
             f.push(key.clone());
             walk(ctx, c, val, &format!("{path}{key}"), &params, &f, default_mime, depth + 1);
             continue;
+        }
+        if ctx.requests >= 3_000 {
+            ctx.warn("only the first 3000 methods were imported".into());
+            return;
         }
         let method = key.trim_end_matches('?');
         if !super::openapi::METHODS.contains(&method) || path.is_empty() {
@@ -159,6 +181,7 @@ fn walk(ctx: &mut Ctx, c: &mut Collection, node: &Value, path: &str, uri_params:
                 ctx.warn(format!("`{k}` annotations are not applied"));
             }
         }
+        ctx.requests += 1;
         insert_at(&mut c.items, folders, Item::Request(Box::new(r)));
     }
 }
@@ -176,7 +199,7 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
     }
     let doc = parse_doc(text)?;
     let types = doc.get("types").cloned().unwrap_or_default();
-    let mut ctx = Ctx { types: &types, warnings: vec![], budget: 100_000 };
+    let mut ctx = Ctx { types: &types, warnings: vec![], budget: 100_000, bytes: 32 << 20, requests: 0 };
     let mut c = Collection { name: doc.get("title").map(scalar).unwrap_or_else(|| name.into()), docs: st(&doc, "description"), ..Default::default() };
     let version = st(&doc, "version");
     let mut base = st(&doc, "baseUri").replace("{version}", &version);

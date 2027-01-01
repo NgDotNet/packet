@@ -47,7 +47,36 @@ pub fn redact_report(r: &mut packet_engine::runner::Report, secrets: &[String]) 
         redact(&mut s.url, secrets);
         if let Some(e) = &mut s.error { redact(e, secrets); }
         for t in &mut s.tests { if let Some(e) = &mut t.error { redact(e, secrets); } }
+        if let Some(d) = &mut s.detail {
+            for h in d.request_headers.iter_mut().chain(&mut d.response_headers) { redact(&mut h.value, secrets); }
+            redact(&mut d.request_body, secrets);
+            redact(&mut d.response_body, secrets);
+        }
     }
+}
+
+/// `{{?Label}}` values these requests would ask for. Pages that cannot ask refuse to start instead.
+pub fn missing_prompts(engine: &packet_engine::Engine, ws: &packet_core::store::Workspace, c: &Collection, ids: &[Id]) -> Vec<String> {
+    let scopes = packet_engine::scopes_for(ws, Some(c));
+    let mut out: Vec<String> = ids.iter().filter_map(|id| c.locate(id)).flat_map(|l| engine.missing_prompts(&l, &scopes)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// All request ids below `folder`, or of the whole collection.
+pub fn request_ids(c: &Collection, folder: Option<&str>) -> Vec<Id> {
+    fn leaves(items: &[Item], out: &mut Vec<Id>) {
+        for i in items { match i { Item::Request(r) => out.push(r.id.clone()), Item::Folder(f) => leaves(&f.items, out) } }
+    }
+    let mut out = vec![];
+    match folder.and_then(|f| c.find(f)) { Some(Item::Folder(f)) => leaves(&f.items, &mut out), _ => leaves(&c.items, &mut out) }
+    out
+}
+
+/// Message for unattended runs of requests that ask for values.
+pub fn prompt_refusal(what: &str, missing: &[String]) -> String {
+    format!("{what} cannot ask for values while it runs. Replace {} with a variable, or use the Runner.", missing.iter().map(|l| format!("{{{{?{l}}}}}")).collect::<Vec<_>>().join(", "))
 }
 
 /// Unique per run, so late events of an older run are ignored even after a workspace switch.

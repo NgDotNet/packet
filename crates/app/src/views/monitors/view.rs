@@ -12,8 +12,8 @@ fn schedule_text(m: &Monitor) -> String {
 }
 
 /// When the scheduler will run it next, for display.
-fn next_run(m: &Monitor) -> String {
-    if !m.enabled { return "Paused".into(); }
+fn next_run(m: &Monitor, here: bool) -> String {
+    if !m.enabled || !here { return "Paused".into(); }
     if !m.cron.trim().is_empty() {
         return match Cron::parse(&m.cron) { Ok(c) => c.next_after(chrono::Local::now()).map_or_else(|| "Never".into(), |t| kit::when(t.timestamp_millis())), Err(e) => format!("{e:#}") };
     }
@@ -49,24 +49,26 @@ fn list(ui: &mut Ui, app: &mut AppState, s: &mut State) {
             let selected = s.selected.as_ref() == Some(&m.id);
             let (rect, r) = widgets::row(ui, 58.0, selected);
             let last = m.history.last();
-            let color = if !m.enabled { p.faint } else { match last { Some(r) if ok(r) => p.success, Some(_) => p.error, None => p.dim } };
+            let foreign = s.paused_here(app, m);
+            let color = if !m.enabled || foreign { p.faint } else { match last { Some(r) if ok(r) => p.success, Some(_) => p.error, None => p.dim } };
             ui.painter().circle_filled(pos2(rect.left() + 12.0, rect.top() + 17.0), 4.5, color);
             widgets::paint_text(ui.painter(), pos2(rect.left() + 26.0, rect.top() + 17.0), rect.width() - 34.0, &m.name, theme::ui_font(13.0), p.text);
-            let sub = if s.running.contains(&m.id) { "running…".to_owned() } else if m.enabled { schedule_text(m) } else { "paused".into() };
-            widgets::paint_text(ui.painter(), pos2(rect.left() + 26.0, rect.top() + 40.0), rect.width() - 158.0, &sub, theme::ui_font(11.5), p.dim);
+            let sub = if s.running.contains(&m.id) { "running…".to_owned() } else if foreign { if s.changes(app, m).is_some() { "paused, changed outside".into() } else { "paused, came with this workspace".into() } } else if m.enabled { schedule_text(m) } else { "paused".into() };
+            widgets::paint_text(ui.painter(), pos2(rect.left() + 26.0, rect.top() + 40.0), rect.width() - if foreign { 34.0 } else { 158.0 }, &sub, theme::ui_font(11.5), p.dim);
             let spark = Rect::from_min_max(pos2(rect.right() - 126.0, rect.top() + 30.0), pos2(rect.right() - 10.0, rect.top() + 50.0));
             let bars: Vec<(bool, f64)> = m.history.iter().map(|r| (ok(r), r.duration_ms)).collect();
-            kit::run_bars(ui.painter(), spark, p.success, p.error, p.border_strong, &bars);
+            if !foreign { kit::run_bars(ui.painter(), spark, p.success, p.error, p.border_strong, &bars); }
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &m.name));
             if r.clicked() { s.selected = Some(m.id.clone()); s.draft = None; s.shown_run = 0; }
-            r.context_menu(|ui| if ui.button(if m.enabled { "Pause" } else { "Resume" }).clicked() { toggle = Some(m.id.clone()); ui.close(); });
+            r.context_menu(|ui| if ui.button(if foreign { "Enable" } else if m.enabled { "Pause" } else { "Resume" }).clicked() { toggle = Some((m.id.clone(), foreign || !m.enabled)); ui.close(); });
         }
-        if let Some(id) = toggle { set_enabled(app, s, &id); }
+        if let Some((id, on)) = toggle { set_enabled(app, s, &id, on); }
     });
 }
 
-fn set_enabled(app: &mut AppState, s: &mut State, id: &str) {
-    if let Some(m) = s.monitors.iter_mut().find(|m| m.id == id) { m.enabled = !m.enabled; }
+fn set_enabled(app: &mut AppState, s: &mut State, id: &str, on: bool) {
+    if on { return s.enable(app, id); }
+    if let Some(m) = s.monitors.iter_mut().find(|m| m.id == id) { m.enabled = false; }
     s.save(app);
     s.reschedule(app);
 }
@@ -75,6 +77,7 @@ fn detail(ui: &mut Ui, app: &mut AppState, s: &mut State) {
     if s.draft.is_some() { return editor(ui, app, s); }
     let p = pal(ui.ctx());
     let Some(m) = s.monitors.iter().find(|m| Some(&m.id) == s.selected.as_ref()).cloned() else { return };
+    let foreign = s.paused_here(app, &m);
     ui.horizontal(|ui| {
         ui.label(theme::semibold(&m.name).size(16.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -87,7 +90,7 @@ fn detail(ui: &mut Ui, app: &mut AppState, s: &mut State) {
                 }).danger());
             }
             if widgets::secondary(ui, "Edit").clicked() { s.draft = Some(Monitor { history: vec![], ..m.clone() }); }
-            if widgets::secondary(ui, if m.enabled { "Pause" } else { "Resume" }).clicked() { set_enabled(app, s, &m.id); }
+            if !foreign && widgets::secondary(ui, if m.enabled { "Pause" } else { "Resume" }).clicked() { set_enabled(app, s, &m.id, !m.enabled); }
             let busy = s.running.contains(&m.id);
             ui.add_enabled_ui(!busy, |ui| if widgets::button(ui, widgets::Kind::Primary, Some(Icon::Runner), if busy { "Running…" } else { "Run now" }).clicked() { s.run_now(app, &m.id); });
         });
@@ -95,12 +98,21 @@ fn detail(ui: &mut Ui, app: &mut AppState, s: &mut State) {
     let collection = app.collection(&m.collection).map_or_else(|| "missing collection".to_owned(), |c| c.name.clone());
     let env = m.environment.as_ref().and_then(|id| app.ws.environments.iter().find(|e| &e.id == id)).map_or("no environment", |e| e.name.as_str());
     ui.label(RichText::new(format!("{collection}  ·  {env}  ·  {}  ·  {} retries", schedule_text(&m), m.retries)).size(12.0).color(p.dim));
+    if foreign {
+        ui.add_space(4.0);
+        let hosts: Vec<String> = super::consent::targets(app, &m).into_iter().collect();
+        let hosts = if hosts.is_empty() { "nothing yet".into() } else { hosts.join(", ") };
+        let why = match s.changes(app, &m) { Some(c) => format!("Paused: changed outside Packet since you allowed it ({}).", super::some_of(&c)), None => "Paused, came with this workspace.".into() };
+        kit::warning(ui, p.warn, &format!("{why} Enabled, it runs every request and script of {collection} ({env}) {}, sending to: {hosts}.", schedule_text(&m)));
+        ui.add_space(4.0);
+        if widgets::button(ui, widgets::Kind::Primary, Some(Icon::Check), "Enable").clicked() { s.enable(app, &m.id); }
+    }
     ui.add_space(6.0);
     let runs = m.history.len();
     let passed = m.history.iter().filter(|r| ok(r)).count();
     let avg = m.history.iter().map(|r| r.avg_ms).sum::<f64>() / runs.max(1) as f64;
     kit::tiles(ui, &[
-        ("Next run", next_run(&m), p.text),
+        ("Next run", next_run(&m, !foreign), p.text),
         ("Runs kept", runs.to_string(), p.text),
         ("Success rate", if runs == 0 { "-".into() } else { format!("{:.0}%", passed as f64 * 100.0 / runs as f64) }, if passed == runs { p.success } else { p.error }),
         ("Avg response", if runs == 0 { "-".into() } else { time_text(avg) }, p.text),
@@ -201,5 +213,6 @@ pub fn demo(app: &mut AppState) {
     s.sync(app);
     s.monitors = vec![monitor("m1", "Orders API smoke test", "", 15, true, &[7, 19]), monitor("m2", "Nightly regression", "0 2 * * mon-fri", 0, true, &[]), monitor("m3", "Payments health", "", 5, false, &[2])];
     s.selected = Some("m1".into());
+    for id in ["m1", "m2"] { s.agree(app, id); }
     app.monitors = s;
 }

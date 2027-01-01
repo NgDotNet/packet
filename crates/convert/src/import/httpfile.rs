@@ -18,6 +18,7 @@ pub fn looks_like(t: &str) -> bool {
 pub fn import(name: &str, text: &str) -> Result<Imported> {
     let mut w = vec![];
     let mut c = Collection { name: name.into(), ..Default::default() };
+    let mut vars = indexmap::IndexMap::new();
     let mut blocks: Vec<(String, Vec<&str>)> = vec![(String::new(), vec![])];
     for l in text.lines() {
         if let Some(title) = l.strip_prefix("###") {
@@ -27,24 +28,25 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
         }
     }
     for (title, lines) in blocks {
-        if let Some(r) = block(title, &lines, &mut c.variables, &mut w) {
+        if let Some(r) = block(title, &lines, &mut vars, &mut w) {
             c.items.push(Item::Request(Box::new(r)));
         }
     }
+    c.variables = vars.into_iter().map(|(k, v)| var(k, v)).collect();
     if c.items.is_empty() {
         bail!("no requests found in the .http file");
     }
     Ok(Imported::one("http-file", c, w))
 }
 
-fn block(mut title: String, lines: &[&str], vars: &mut Vec<Variable>, w: &mut Vec<String>) -> Option<Request> {
+fn block(mut title: String, lines: &[&str], vars: &mut indexmap::IndexMap<String, String>, w: &mut Vec<String>) -> Option<Request> {
     let mut i = 0;
     // preamble: variables, comments, directives
     while i < lines.len() {
         let l = lines[i].trim();
         if let Some(rest) = l.strip_prefix('@') {
             if let Some((k, v)) = rest.split_once('=') {
-                add_var(vars, k.trim(), v.trim());
+                vars.entry(k.trim().to_owned()).or_insert_with(|| v.trim().to_owned());
             }
         } else if l.starts_with('#') || l.starts_with("//") {
             let c = l.trim_start_matches(['#', '/']).trim();

@@ -24,19 +24,20 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
     ui.add_space(6.0);
 
     let q = app.sidebar.env_search.to_lowercase();
-    let envs: Vec<(String, String, usize)> = app.ws.environments.iter().filter(|e| e.name.to_lowercase().contains(&q)).map(|e| (e.id.clone(), e.name.clone(), e.variables.len())).collect();
+    let envs: Vec<(String, String, usize, String)> = app.ws.environments.iter().filter(|e| e.name.to_lowercase().contains(&q)).map(|e| (e.id.clone(), e.name.clone(), e.variables.len(), e.color.clone())).collect();
     if app.ws.environments.is_empty() {
         widgets::empty_state(ui, Icon::Env, "No environments", "Switch between sets of variables such as staging and production.");
         return;
     }
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for (id, name, count) in envs {
+        for (id, name, count, color) in envs {
             let active = app.ws.active_env.as_deref() == Some(&id);
             let selected = open == Some(Some(id.clone()));
             let (rect, r) = widgets::row(ui, 32.0, selected);
             icons::paint(ui.painter(), Rect::from_min_size(rect.left_center() + vec2(8.0, -7.0), vec2(14.0, 14.0)), Icon::Env, if active { p.accent } else { p.dim });
             widgets::paint_text(ui.painter(), rect.left_center() + vec2(30.0, 0.0), rect.width() - 70.0, &name, theme::ui_font(13.0), p.text);
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
+            if let Some(c) = crate::views::envtools::color(&color) { ui.painter().circle_filled(pos2(rect.right() - 38.0, rect.center().y), 4.0, c); }
             let check = Rect::from_min_size(pos2(rect.right() - 28.0, rect.center().y - 11.0), vec2(22.0, 22.0));
             let c = ui.interact(check, r.id.with("active"), Sense::click()).on_hover_text(if active { "Active environment" } else { "Set active" });
             if active || ui.rect_contains_pointer(rect) { icons::paint(ui.painter(), check.shrink(4.0), Icon::Check, if active { p.success } else { p.faint }); }

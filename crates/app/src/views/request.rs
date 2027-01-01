@@ -2,7 +2,7 @@
 use crate::{
     state::{Action, AppState, ReqSection, RequestTab},
     theme::{self, pal},
-    views::{auth, body, reqsettings, response},
+    views::{auth, body, envtools, reqsettings, reqvars, response},
     widgets::{self, Icon, code::Code, highlight::{Lang, VarCtx}, kvtable::Table, varfield::Field},
 };
 use packet_core::*;
@@ -60,13 +60,19 @@ fn breadcrumb(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
         }
         let name = ui.add(egui::Label::new(theme::semibold(&r.draft.name).size(13.5)).sense(egui::Sense::click()).truncate()).on_hover_text("Rename");
         if name.clicked() { app.dialog = Some(crate::views::dialogs::Dialog::rename_tab(tab, r.draft.name.clone())); }
+        // The tag row takes height, so it appears only once there is something in it.
+        if r.draft.tags.is_empty() && app.located(r.collection.as_deref(), &r.draft).tags.is_empty() && !ui.data(|d| d.get_temp::<bool>(adding_tags(tab)).unwrap_or(false))
+            && ui.add(egui::Button::new(RichText::new("+ Tag").size(11.5).color(p.faint)).frame(false)).on_hover_text("Tags let the runner pick requests").clicked()
+        {
+            ui.data_mut(|d| d.insert_temp(adding_tags(tab), true));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::button(ui, widgets::Kind::Secondary, Some(Icon::Save), "Save").on_hover_text(crate::views::shortcuts::text(ui.ctx(), Action::Save)).clicked() { app.actions.push(Action::Save); }
             if widgets::button(ui, widgets::Kind::Ghost, Some(Icon::Code), "Code").clicked() { app.actions.push(Action::CodeSnippet); }
-            if !r.draft.examples.is_empty() {
-                let b = widgets::button(ui, widgets::Kind::Ghost, Some(Icon::ChevronDown), &format!("Examples ({})", r.draft.examples.len()));
-                egui::Popup::menu(&b).show(|ui| response::examples_menu(ui, app, r));
-            }
+            let n = r.draft.examples.len();
+            let label = if n == 0 { "Examples".to_string() } else { format!("Examples ({n})") };
+            let b = widgets::button(ui, widgets::Kind::Ghost, Some(Icon::ChevronDown), &label);
+            egui::Popup::menu(&b).show(|ui| response::examples_menu(ui, app, r));
         });
     });
 }
@@ -148,8 +154,11 @@ fn method_picker(ui: &mut Ui, app: &mut AppState, method: &mut String) {
 
 pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
     let p = pal(ui.ctx());
-    let vars = app.var_ctx(r.collection.as_deref());
+    let mut vars = app.var_ctx(r.collection.as_deref());
+    add_request_scopes(app, r, &mut vars);
+    envtools::strip(ui, app, r.collection.as_deref());
     breadcrumb(ui, app, tab, r);
+    tag_row(ui, app, tab, r);
     ui.add_space(2.0);
     url_bar(ui, app, r, &vars);
     ui.add_space(4.0);
@@ -159,10 +168,31 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
         egui::Panel::right("response-side").resizable(true).default_size(avail.x * 0.5).size_range(320.0..=(avail.x - 340.0).max(321.0)).frame(pane(p.bg).inner_margin(Margin { left: 12, right: 0, top: 2, bottom: 0 }))
             .show(ui, |ui| { ui.take_available_space(); response::ui(ui, app, tab, r) });
     } else {
-        egui::Panel::bottom("response-below").resizable(true).default_size(avail.y * 0.48).size_range(120.0..=(avail.y - 130.0).max(121.0)).frame(pane(p.bg).inner_margin(Margin { left: 0, right: 0, top: 8, bottom: 0 }))
+        egui::Panel::bottom("response-below").resizable(true).default_size(avail.y * if avail.y < 520.0 { 0.4 } else { 0.48 }).size_range(120.0..=(avail.y - 130.0).max(121.0)).frame(pane(p.bg).inner_margin(Margin { left: 0, right: 0, top: 8, bottom: 0 }))
             .show(ui, |ui| { ui.take_available_space(); response::ui(ui, app, tab, r) });
     }
     egui::CentralPanel::default().frame(pane(p.bg)).show(ui, |ui| editor(ui, app, tab, r, &vars));
+    crate::views::examples::show(ui.ctx(), app, r);
+}
+
+/// Request and folder variables are visible only inside this request.
+fn add_request_scopes(app: &AppState, r: &RequestTab, vars: &mut VarCtx) {
+    let located = app.located(r.collection.as_deref(), &r.draft);
+    vars.secrets.extend(located.folder_vars.iter().chain(&r.draft.variables).filter(|v| v.secret).map(|v| v.key.clone()));
+    vars.scopes.folder = packet_core::vars::to_map(&located.folder_vars);
+    vars.scopes.request = packet_core::vars::to_map(&r.draft.variables);
+}
+
+fn adding_tags(tab: u64) -> egui::Id { egui::Id::unique(("adding-tags", tab)) }
+
+fn tag_row(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab) {
+    let located = app.located(r.collection.as_deref(), &Request { tags: vec![], ..r.draft.clone() });
+    if r.draft.tags.is_empty() && located.tags.is_empty() && !ui.data(|d| d.get_temp::<bool>(adding_tags(tab)).unwrap_or(false)) { return; }
+    let known = reqvars::all_tags(app);
+    ui.horizontal_wrapped(|ui| {
+        widgets::caption(ui, "Tags");
+        reqvars::tags(ui, egui::Id::unique(("tags", tab)), &mut r.draft.tags, &known, &located.tags);
+    });
 }
 
 fn editor(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab, vars: &VarCtx) {
@@ -177,6 +207,8 @@ fn editor(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab, vars: &
         (ReqSection::Headers, "Headers", count(d.headers.iter().filter(|x| x.enabled).count())),
         (ReqSection::Body, "Body", dot(d.body != Body::None)),
         (ReqSection::Scripts, "Scripts", dot(!d.scripts.pre_request.is_empty() || !d.scripts.post_response.is_empty())),
+        (ReqSection::Variables, "Variables", count(d.variables.iter().filter(|x| x.enabled && !x.key.is_empty()).count() + d.captures.iter().filter(|c| c.enabled).count())),
+        (ReqSection::Checks, "Checks", count(d.asserts.iter().filter(|a| a.enabled).count())),
         (ReqSection::Settings, "Settings", String::new()),
         (ReqSection::Docs, "Docs", dot(!d.docs.is_empty())),
         (ReqSection::Notes, "Notes", count(notes)),
@@ -184,7 +216,13 @@ fn editor(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab, vars: &
     widgets::tabs(ui, &mut r.section, &items);
     match r.section {
         ReqSection::Body => body::ui(ui, app, tab, r, vars),
-        ReqSection::Scripts => scripts(ui, &mut r.draft.scripts, app.settings.wrap_lines),
+        ReqSection::Scripts => {
+            let marks: Vec<Mark> = r.result.as_ref().map(|res| {
+                let own = app.located(r.collection.as_deref(), &r.draft).scripts.len().saturating_sub(1);
+                res.script_errors.iter().filter(|e| e.script == own).map(|e| (e.phase == packet_script::Phase::PostResponse, e.line, e.message.clone())).collect()
+            }).unwrap_or_default();
+            script_editor(ui, &mut r.draft.scripts, app.settings.wrap_lines, Some(vars), &marks, &mut r.view.goto);
+        }
         ReqSection::Docs => docs(ui, &mut r.draft.docs),
         ReqSection::Notes => crate::views::comments::ui(ui, app, &r.draft.id),
         section => {
@@ -197,7 +235,19 @@ fn editor(ui: &mut Ui, app: &mut AppState, tab: u64, r: &mut RequestTab, vars: &
                         Table::new(egui::Id::unique(("path", tab))).vars(vars).fixed().show_tight(ui, &mut r.draft.path_vars);
                     }
                 }
-                ReqSection::Headers => headers(ui, tab, &mut r.draft, &auto, vars),
+                ReqSection::Headers => {
+                    let inherited = r.collection.as_deref().and_then(|c| app.collection(c)).map(|c| reqvars::inherited_headers(c, &r.draft)).unwrap_or_default();
+                    reqvars::inherited_table(ui, &inherited);
+                    headers(ui, tab, &mut r.draft, &auto, vars);
+                }
+                ReqSection::Variables => {
+                    widgets::caption(ui, "Variables for this request");
+                    widgets::hint(ui, "Used only by this request. They override folder, environment and collection values.");
+                    Table::new(egui::Id::unique(("rvars", tab))).vars(vars).key_label("Variable").single().show_tight(ui, &mut r.draft.variables);
+                    ui.add_space(12.0);
+                    reqvars::captures(ui, egui::Id::unique(("captures", tab)), &mut r.draft.captures, vars, app.active_env().is_none());
+                }
+                ReqSection::Checks => reqvars::asserts(ui, egui::Id::unique(("asserts", tab)), &mut r.draft.asserts, vars),
                 ReqSection::Auth => {
                     let inherited = app.located(r.collection.as_deref(), &Request { auth: Auth::Inherit, ..r.draft.clone() }).auth;
                     let collection = r.collection.clone();
@@ -268,9 +318,15 @@ const SNIPPETS: &[(&str, &str, bool)] = &[
 ];
 
 /// Pre-request / post-response editors, shared with the collection and folder editors.
-pub fn scripts(ui: &mut Ui, s: &mut Scripts, wrap: bool) {
+pub fn scripts(ui: &mut Ui, s: &mut Scripts, wrap: bool) { script_editor(ui, s, wrap, None, &[], &mut None) }
+
+/// (post-response, line, message) of a failed run.
+pub type Mark = (bool, u32, String);
+
+fn script_editor(ui: &mut Ui, s: &mut Scripts, wrap: bool, vars: Option<&VarCtx>, marks: &[Mark], goto: &mut Option<(bool, u32)>) {
     let id = ui.scope_id().with("script-phase");
     let mut post: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let jump = goto.take().map(|(p, line)| { post = p; line });
     let code_id = ui.scope_id().with(("script", post));
     let snippet = ui.horizontal(|ui| {
         widgets::segmented(ui, &mut post, &[(false, "Pre-request"), (true, "Post-response")]);
@@ -296,7 +352,13 @@ pub fn scripts(ui: &mut Ui, s: &mut Scripts, wrap: bool) {
         text.push('\n');
     }
     let hint = if post { "// Runs after the response arrives, for example:\n// pm.test(\"OK\", () => pm.response.to.have.status(200));" } else { "// Runs before the request is sent" };
-    Code::new(code_id, Lang::JavaScript).wrap(wrap).hint(hint).show(ui, text);
+    let marked: Vec<(u32, String)> = marks.iter().filter(|m| m.0 == post).map(|m| (m.1, m.2.clone())).collect();
+    for (line, message) in marked.iter().take(2) {
+        ui.add(egui::Label::new(RichText::new(format!("Line {line}: {message}")).size(12.0).color(pal(ui.ctx()).error)).truncate()).on_hover_text(message);
+    }
+    let mut code = Code::new(code_id, Lang::JavaScript).wrap(wrap).hint(hint).marks(marked).goto(jump);
+    if let Some(v) = vars { code = code.vars(v); }
+    code.show(ui, text);
     ui.data_mut(|d| d.insert_temp(id, post));
 }
 

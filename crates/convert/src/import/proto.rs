@@ -116,11 +116,19 @@ pub fn import(file_name: &str, text: &str) -> Result<Imported> {
     match compiler.open_file(&base) {
         Ok(_) => {
             let pool = compiler.descriptor_pool();
-            for service in pool.services() {
+            let (mut count, mut output) = (0, 0);
+            'services: for service in pool.services() {
                 for m in service.methods() {
+                    count += 1;
+                    if count > 2_000 || output > 16 << 20 {
+                        w.push("the file is too large; only part of it was imported".into());
+                        break 'services;
+                    }
                     let mut budget = 400;
                     let sample = message(&m.input(), 0, &mut budget);
-                    let item = request(&base, service.full_name(), m.name(), pretty(&sample), streaming(m.is_client_streaming(), m.is_server_streaming()), String::new());
+                    let text = pretty(&sample);
+                    output += text.len();
+                    let item = request(&base, service.full_name(), m.name(), text, streaming(m.is_client_streaming(), m.is_server_streaming()), String::new());
                     insert_at(&mut c.items, &[service.name().to_owned()], item);
                 }
             }

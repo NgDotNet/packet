@@ -31,7 +31,16 @@ pub fn load(app: &mut AppState) {
 pub fn save(app: &mut AppState, name: &str, source: &str) {
     if !valid_name(name) { return app.toasts.error("Package names use letters, digits, '-', '_', '.' and '@'."); }
     if let Err(e) = write_atomic(&dir(app).join(format!("{name}.js")), source.as_bytes()) { return app.toasts.error(format!("Package not saved: {e}")); }
+    reload_after(app, name);
+}
+
+/// Reloads after the user changed the package `name`.
+fn reload_after(app: &mut AppState, name: &str) {
+    let before = app.engine.packages.clone();
     load(app);
+    // This may also bring in other files that changed meanwhile; those are not the user's doing.
+    let others = |m: &Map| m.iter().filter(|(k, _)| *k != name).map(|(k, v)| (k.clone(), v.clone())).collect::<Map>();
+    if others(&before) == others(&app.engine.packages) { app.monitors_saved_here(); } else { app.monitors_changed_outside(); }
 }
 
 fn select(app: &mut AppState, name: &str) {
@@ -86,7 +95,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
                     app.confirm = Some(Confirm::new("Delete package?", format!("Scripts that require “{n}” will fail."), "Delete", move |app| {
                         if let Err(e) = std::fs::remove_file(dir(app).join(format!("{n}.js"))) { app.toasts.error(format!("Not deleted: {e}")); }
                         app.data.packages.selected = None;
-                        load(app);
+                        reload_after(app, &n);
                     }).danger());
                 }
                 ui.add_enabled_ui(dirty, |ui| {

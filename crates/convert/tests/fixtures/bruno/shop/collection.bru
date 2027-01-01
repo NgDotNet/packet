@@ -1,0 +1,24 @@
+headers {
+  X-App: shop
+  ~X-Off: 1
+}
+
+auth {
+  mode: bearer
+}
+
+auth:bearer {
+  token: {{token}}
+}
+
+vars:pre-request {
+  base: https://api.test
+}
+
+script:pre-request {
+  bru.setVar("at", Date.now());
+}
+
+docs {
+  # Shop API
+}

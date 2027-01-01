@@ -32,14 +32,18 @@ pub struct Table<'a> {
     pub key_words: &'a [&'a str],
     pub key_label: &'a str,
     pub fixed_rows: bool,
+    /// Variables without an initial value column.
+    pub single_value: bool,
 }
 impl<'a> Table<'a> {
-    pub fn new(id: Id) -> Self { Self { id, vars: None, key_words: &[], key_label: "Key", fixed_rows: false } }
+    pub fn new(id: Id) -> Self { Self { id, vars: None, key_words: &[], key_label: "Key", fixed_rows: false, single_value: false } }
     pub fn vars(mut self, v: &'a VarCtx) -> Self { self.vars = Some(v); self }
     pub fn words(mut self, w: &'a [&'a str]) -> Self { self.key_words = w; self }
     pub fn key_label(mut self, l: &'a str) -> Self { self.key_label = l; self }
     /// Rows cannot be added or removed (path variables).
     pub fn fixed(mut self) -> Self { self.fixed_rows = true; self }
+
+    pub fn single(mut self) -> Self { self.single_value = true; self }
 
     pub fn show<T: Row>(self, ui: &mut Ui, rows: &mut Vec<T>) -> Out { self.render(ui, rows, None) }
 
@@ -75,7 +79,7 @@ impl<'a> Table<'a> {
         }
         ui.data_mut(|d| d.remove::<String>(bulk_id));
 
-        let has_initial = T::default().initial().is_some();
+        let has_initial = T::default().initial().is_some() && !self.single_value;
         let total = ui.available_width().max(360.0);
         let (check, act) = (30.0, 30.0);
         let flex = total - check - act;

@@ -1,0 +1,10 @@
+{"_type":"export","__export_format":4,"resources":[
+ {"_id":"wrk_1","_type":"workspace","name":"Petstore","description":"d"},
+ {"_id":"fld_1","_type":"request_group","parentId":"wrk_1","name":"Pets","metaSortKey":-2,"environment":{"petId":"7"},"authentication":{"type":"basic","username":"u","password":"{{ _.pw }}"}},
+ {"_id":"req_1","_type":"request","parentId":"fld_1","name":"Get pet","method":"GET","url":"{{ _.base_url }}/pets/:id?x=1","pathParameters":[{"name":"id","value":"{{ _['petId'] }}"}],"parameters":[{"name":"q","value":"{% uuid 'v4' %}"}],"headers":[{"name":"Accept","value":"*/*","disabled":true}],"afterResponseScript":"insomnia.environment.set('a', 1);"},
+ {"_id":"req_2","_type":"request","parentId":"wrk_1","name":"Upload","method":"POST","url":"https://a.test/u","metaSortKey":-1,"body":{"mimeType":"multipart/form-data","params":[{"name":"f","type":"file","fileName":"/tmp/a.png"},{"name":"n","value":"v"}]},"authentication":{"type":"oauth2","grantType":"client_credentials","accessTokenUrl":"https://a.test/t","clientId":"c","clientSecret":"s"},"settingEncodeUrl":false},
+ {"_id":"env_1","_type":"environment","parentId":"wrk_1","name":"Base Environment","data":{"base_url":"https://a.test","nested":{"k":1}}},
+ {"_id":"env_2","_type":"environment","parentId":"env_1","name":"Staging","data":{"base_url":"https://staging.test"}},
+ {"_id":"ws_1","_type":"websocket_request","parentId":"wrk_1","name":"Socket","url":"wss://a.test/ws","metaSortKey":5},
+ {"_id":"x","_type":"unit_test_suite","parentId":"wrk_1","name":"Suite"}
+]}

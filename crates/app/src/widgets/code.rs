@@ -79,14 +79,19 @@ pub struct Code<'a> {
     pub wrap: bool,
     pub hint: &'a str,
     pub height: f32,
+    /// (1-based line, message) to highlight.
+    pub marks: Vec<(u32, String)>,
+    pub goto: Option<u32>,
 }
 
 impl<'a> Code<'a> {
-    pub fn new(id: Id, lang: Lang) -> Self { Self { id, lang, vars: None, wrap: true, hint: "", height: f32::INFINITY } }
+    pub fn new(id: Id, lang: Lang) -> Self { Self { id, lang, vars: None, wrap: true, hint: "", height: f32::INFINITY, marks: vec![], goto: None } }
     pub fn vars(mut self, v: &'a VarCtx) -> Self { self.vars = Some(v); self }
     pub fn wrap(mut self, w: bool) -> Self { self.wrap = w; self }
     pub fn hint(mut self, h: &'a str) -> Self { self.hint = h; self }
     pub fn height(mut self, h: f32) -> Self { self.height = h; self }
+    pub fn marks(mut self, m: Vec<(u32, String)>) -> Self { self.marks = m; self }
+    pub fn goto(mut self, line: Option<u32>) -> Self { self.goto = line; self }
 
     pub fn show(self, ui: &mut Ui, outer: &mut String) -> bool {
         let text = &mut *outer;
@@ -99,7 +104,8 @@ impl<'a> Code<'a> {
             search.open = true;
             ui.memory_mut(|m| m.request_focus(skey.with("q")));
         }
-        let completer = Completer::begin(ui, self.id);
+        let mut completer = Completer::begin(ui, self.id);
+        completer.script = self.lang == Lang::JavaScript;
         let fkey = self.id.with("folds");
         let mut folds: Folds = ui.data(|d| d.get_temp(fkey)).unwrap_or_default();
         // An outside change (format, snippet, reload) invalidates the folded view.
@@ -127,7 +133,13 @@ impl<'a> Code<'a> {
             });
             if !folded_keys { edit_keys(ui, self.id, self.lang, &mut view, &prefs); }
         }
-        if search.open && folds.active() { folds.unfold_all(&mut view); }
+        if (search.open || self.goto.is_some()) && folds.active() { folds.unfold_all(&mut view); }
+        if let Some(target) = self.goto {
+            // The caret goes to the start of the line so typing continues there.
+            let at = view.split('\n').take(target.saturating_sub(1) as usize).map(|l| l.chars().count() + 1).sum::<usize>().min(view.chars().count());
+            set_selection(ui, self.id, (at, at));
+            ui.memory_mut(|m| m.request_focus(self.id));
+        }
         let text = &mut view;
         let mut changed = false;
         let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -172,8 +184,15 @@ impl<'a> Code<'a> {
                     for row in &out.galley.rows {
                         let y = out.galley_pos.y + row.pos.y;
                         let source = view_lines.get(view_line).copied().unwrap_or("");
+                        let mark = self.marks.iter().find(|m| m.0 as usize == line);
+                        if first && self.goto.is_some_and(|g| g as usize == line) { ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(grect.left(), y), vec2(1.0, row_h)), Some(egui::Align::Center)); }
                         if first && y + row_h >= clip.top() && y <= clip.bottom() {
-                            ui.painter().text(egui::pos2(grect.right() - 18.0, y + row_h / 2.0), egui::Align2::RIGHT_CENTER, line, theme::mono(11.0), p.faint);
+                            if let Some((_, message)) = mark {
+                                let band = egui::Rect::from_min_max(egui::pos2(grect.left(), y), egui::pos2(clip.right(), y + row_h));
+                                ui.painter().rect_filled(band, 0, theme::alpha(p.error, 34));
+                                ui.interact(egui::Rect::from_min_size(band.min, vec2(grect.width() - 16.0, row_h)), self.id.with(("mark", line)), Sense::hover()).on_hover_text(message);
+                            }
+                            ui.painter().text(egui::pos2(grect.right() - 18.0, y + row_h / 2.0), egui::Align2::RIGHT_CENTER, line, theme::mono(11.0), if mark.is_some() { p.error } else { p.faint });
                             let folded = folds.is_folded(source);
                             let region = regions.iter().find(|r| r.0 == view_line);
                             if folded || region.is_some() {

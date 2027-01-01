@@ -33,6 +33,8 @@ fn node(e: &BytesStart) -> Node {
     let (prefix, name) = full.split_once(':').map_or(("", full.as_str()), |(p, n)| (p, n));
     let attrs = e
         .attributes()
+        // the duplicate check compares every pair of attributes
+        .with_checks(false)
         .flatten()
         .map(|a| {
             let k = a.key.as_ref().to_string();
@@ -104,12 +106,15 @@ pub fn parse(text: &str, warnings: &mut Vec<String>) -> Result<Node> {
                         Some(c) => top.text.push(c),
                         None => {
                             top.text.push_str(&format!("&{name};"));
-                            warnings.push(format!("XML entity `&{name};` was not expanded"));
+                            let m = format!("XML entity `&{name};` was not expanded");
+                            if warnings.len() < 100 && !warnings.contains(&m) {
+                                warnings.push(m);
+                            }
                         }
                     }
                 }
             }
-            Event::DocType(_) => warnings.push("DOCTYPE was ignored; entities are never expanded".into()),
+            Event::DocType(_) if warnings.len() < 100 => warnings.push("DOCTYPE was ignored; entities are never expanded".into()),
             Event::Eof => break,
             _ => {}
         }

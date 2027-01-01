@@ -169,7 +169,7 @@ fn mock_serves_examples_logs_hits_and_sets_the_variable() {
     h.app.target = Some(Target { collection: "c-orders".into(), folder: None });
     h.open(Section::Mocks);
     let mut s = std::mem::take(&mut h.app.mocks);
-    s.options("c-orders").port = 0;
+    s.definition("c-orders").unwrap().port = 0;
     s.start(&mut h.app, "c-orders");
     h.app.mocks = s;
     h.wait("mock", |a| a.mocks.servers["c-orders"].running());
@@ -181,7 +181,7 @@ fn mock_serves_examples_logs_hits_and_sets_the_variable() {
     let mut s = std::mem::take(&mut h.app.mocks);
     s.set_variable(&mut h.app, "c-orders");
     assert_eq!(h.app.active_env().unwrap().variables[0].value, format!("http://{addr}"));
-    s.options("c-orders").delay_ms = 5;
+    s.definition("c-orders").unwrap().options.delay_ms = 5;
     assert!(s.needs_restart("c-orders"));
     s.stop("c-orders");
     assert!(!s.servers["c-orders"].running());
@@ -225,3 +225,6 @@ fn automation_pages_show_empty_states_for_a_blank_workspace() {
     h.app.ws.collections.clear();
     for s in [Section::Runner, Section::Performance, Section::Mocks, Section::Monitors, Section::Capture] { h.open(s); }
 }
+
+mod consent;
+mod runui;

@@ -12,21 +12,41 @@ pub fn workspace_dir(name: Option<&str>) -> std::path::PathBuf {
     }
 }
 
-/// The named workspace; an unnamed one that does not exist is just empty, so file-only commands work anywhere.
-pub fn workspace(name: Option<&str>) -> Result<(Store, Workspace)> {
+/// The named workspace, read without writing or migrating anything. An unnamed one that does not exist is just
+/// empty, so file-only commands work anywhere.
+pub fn workspace(name: Option<&str>) -> Result<(Store, Workspace)> { open(name, Store::open_read_only) }
+
+/// Only for commands that save. Converting an old workspace is the user's decision, so it is refused here.
+pub fn workspace_for_write(name: Option<&str>) -> Result<(Store, Workspace)> {
+    ask_to_convert(&workspace_dir(name))?;
+    open(name, Store::open)
+}
+pub fn ask_to_convert(dir: &Path) -> Result<()> {
+    anyhow::ensure!(!Store::needs_conversion(dir), "{} was made by an older Packet and nothing was saved. Convert it first with `packet-cli convert`; the originals are kept in its backup folder", dir.display());
+    Ok(())
+}
+
+fn open(name: Option<&str>, how: fn(std::path::PathBuf) -> Result<(Store, Workspace)>) -> Result<(Store, Workspace)> {
     let dir = workspace_dir(name);
     if !dir.is_dir() {
         anyhow::ensure!(name.is_none(), "no workspace at {}", dir.display());
         return Ok((Store { root: dir }, Workspace::default()));
     }
-    Store::open(&dir).with_context(|| format!("cannot open workspace {}", dir.display()))
+    how(dir.clone()).with_context(|| format!("cannot open workspace {}", dir.display()))
 }
 
 pub fn read(path: &str) -> Result<String> { std::fs::read_to_string(path).with_context(|| format!("cannot read '{path}'")) }
 
 fn file_name(path: &str) -> String { Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
-pub fn import_file(path: &str) -> Result<packet_convert::import::Imported> { packet_convert::import::import(&file_name(path), &read(path)?) }
+/// A file, a ZIP archive or a collection folder in any importable format.
+pub fn import_file(path: &str) -> Result<packet_convert::import::Imported> {
+    if Path::new(path).is_dir() { return packet_convert::import::import_dir(Path::new(path)); }
+    packet_convert::import::import_bytes(&file_name(path), &std::fs::read(path).with_context(|| format!("cannot read '{path}'"))?)
+}
+
+/// A folder that is a Bruno or OpenCollection collection.
+fn collection_folder(spec: &str) -> bool { ["bruno.json", "opencollection.yml", "opencollection.yaml"].iter().any(|f| Path::new(spec).join(f).is_file()) }
 
 fn native<T: serde::de::DeserializeOwned>(text: &str, key: &str) -> Option<T> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -37,8 +57,8 @@ fn native<T: serde::de::DeserializeOwned>(text: &str, key: &str) -> Option<T> {
 
 /// A collection file (native or any importable format), or a workspace collection by id or name.
 pub fn collection(spec: &str, ws: &Workspace) -> Result<Collection> {
-    if Path::new(spec).is_file() {
-        if let Some(c) = native::<Collection>(&read(spec)?, "items") { return Ok(c); }
+    if Path::new(spec).is_file() || collection_folder(spec) {
+        if let Some(c) = read(spec).ok().and_then(|t| native::<Collection>(&t, "items")) { return Ok(c); }
         let imported = import_file(spec)?;
         for w in &imported.warnings { eprintln!("warning: {w}"); }
         return imported.collections.into_iter().next().with_context(|| format!("'{spec}' contains no collection"));
@@ -77,6 +97,15 @@ pub struct Vars {
     pub env_var: Vec<String>,
     #[arg(long = "global-var", value_name = "KEY=VALUE")]
     pub global_var: Vec<String>,
+    /// Environment of the collection (name or id)
+    #[arg(long)]
+    pub collection_env: Option<String>,
+    /// .env file behind {{process.env.NAME}}; repeatable, after the one next to a collection file
+    #[arg(long = "env-file", value_name = "FILE")]
+    pub env_file: Vec<String>,
+    /// Let {{process.env.NAME}} read operating system variables
+    #[arg(long)]
+    pub os_env: bool,
 }
 
 impl Vars {
@@ -96,6 +125,54 @@ impl Vars {
         });
         Ok(())
     }
+
+    pub fn settings(&self) -> AppSettings {
+        let mut s = Store::load_settings();
+        s.use_os_env |= self.os_env;
+        s
+    }
+
+    /// What depends on the collection: its environment and `.env` files. The collection joins `ws` if it came from a file.
+    pub fn for_collection(&self, ws: &mut Workspace, c: &Collection, spec: &str) -> Result<()> {
+        if !ws.collections.iter().any(|x| x.id == c.id) { ws.collections.push(c.clone()); }
+        if let Some(wanted) = &self.collection_env {
+            let env = c.environments.iter().find(|e| &e.id == wanted || &e.name == wanted).with_context(|| format!("collection '{}' has no environment '{wanted}'", c.name))?;
+            ws.collection_envs.insert(c.id.clone(), env.id.clone());
+        }
+        let beside = if Path::new(spec).is_file() { Some(Path::new(spec).with_file_name(".env")) } else { collection_folder(spec).then(|| Path::new(spec).join(".env")) };
+        let beside = beside.filter(|p| p.is_file());
+        for path in beside.into_iter().chain(self.env_file.iter().map(Into::into)) {
+            let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read '{}'", path.display()))?;
+            ws.dotenv.extend(dotenv(&text));
+        }
+        Ok(())
+    }
+}
+
+/// `KEY=value` lines; `#` comments, `export` and quotes are understood.
+fn dotenv(text: &str) -> impl Iterator<Item = (String, String)> {
+    text.trim_start_matches('\u{feff}').lines().filter_map(|line| {
+        let line = line.trim();
+        let (k, v) = line.strip_prefix("export ").unwrap_or(line).split_once('=')?;
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty() || k.starts_with('#') { return None; }
+        let value = match v.chars().next() {
+            Some(q @ ('"' | '\'')) if v.len() > 1 && v.ends_with(q) => {
+                let inner = &v[1..v.len() - 1];
+                if q == '"' { inner.replace("\\n", "\n") } else { inner.to_owned() }
+            }
+            _ => v.split(" #").next().unwrap_or_default().trim_end().to_owned(),
+        };
+        Some((k.to_owned(), value))
+    })
+}
+
+/// `Label=value` answers for `{{?Label}}`.
+pub fn prompts(list: &[String]) -> Result<packet_core::vars::Map> {
+    list.iter().map(|p| {
+        let (k, v) = p.split_once('=').with_context(|| "expected --prompt \"Label=value\"".to_owned())?;
+        Ok((k.trim().to_owned(), v.to_owned()))
+    }).collect()
 }
 
 /// Data sources live in `<workspace>/datasets.json`.

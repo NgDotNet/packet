@@ -1,7 +1,8 @@
 //! Sending: resolve inheritance, run the engine off-thread, fold results back into the workspace.
 use super::{AppState, Msg, RequestTab, TabKind};
 use packet_core::{vars::{Map, Scopes}, *};
-use packet_engine::SendResult;
+use packet_engine::{SendResult, write_environment};
+use crate::views::{prompts::Pending, reqvars};
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +16,7 @@ impl AppState {
             if let Some(l) = c.locate(&draft.id) { return l; }
         }
         let auth = if draft.auth == Auth::Inherit { Auth::None } else { draft.auth.clone() };
-        Located { request: draft.clone(), auth, settings: draft.settings.clone(), scripts: vec![draft.scripts.clone()], path: vec![] }
+        Located { request: draft.clone(), auth, settings: draft.settings.clone(), scripts: vec![draft.scripts.clone()], path: vec![], ..Default::default() }
     }
 
     pub fn scopes_of(&self, collection: Option<&str>, url: &str) -> Scopes {
@@ -25,6 +26,9 @@ impl AppState {
             let host = url::Url::parse(&resolved).ok().and_then(|u| u.host_str().map(str::to_owned));
             scopes.vault = v.for_host(&host.unwrap_or_default());
         }
+        // Answers and fetched secrets of the action being resumed, never kept afterwards.
+        scopes.prompts.extend(self.asks.active.clone());
+        scopes.external.extend(self.asks.external.clone());
         scopes
     }
 
@@ -34,8 +38,11 @@ impl AppState {
         if r.draft.url.trim().is_empty() { self.toasts.info("Enter a request URL first"); return; }
         let located = self.located(r.collection.as_deref(), &r.draft);
         let scopes = self.scopes_of(r.collection.as_deref(), &r.draft.url);
-        let info = packet_script::Info { request_name: r.draft.name.clone(), request_id: r.draft.id.clone(), iteration: 0, iteration_count: 1, location: located.path.clone(), environment_name: self.active_env().map(|e| e.name.clone()).unwrap_or_default() };
         let streaming = r.draft.headers.iter().any(|h| h.enabled && h.key.eq_ignore_ascii_case("accept") && h.value.contains("text/event-stream"));
+        // A normal send fetches secret-manager values itself; a stream is prepared here.
+        if self.hold_for_references(Pending::Send { tab: tab_id, download }, &located, &scopes, streaming) { return; }
+        let Some(TabKind::Request(r)) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| &t.kind) else { return };
+        let info = packet_script::Info { request_name: r.draft.name.clone(), request_id: r.draft.id.clone(), iteration: 0, iteration_count: 1, location: located.path.clone(), environment_name: self.active_env().map(|e| e.name.clone()).unwrap_or_default() };
         let cancel = CancellationToken::new();
         let (engine, ws, bg) = (self.engine.clone(), Arc::new(self.ws.clone()), self.bg.clone());
         let token = cancel.clone();
@@ -54,12 +61,17 @@ impl AppState {
             }
         } else {
             let before = scopes.clone();
+            // Only a send someone is watching may open the browser to sign in. Not in demo and test mode.
+            let engine = if self.persist { engine.with_browser(Arc::new(|url| { let _ = webbrowser::open(url); })) } else { engine };
             self.bg.handle.spawn(async move {
                 let request = located.request.clone();
                 // A separate task so that a panic below still ends the "sending" state.
+                let captures = if located.captures.is_empty() { request.captures.clone() } else { located.captures.clone() };
                 let run = tokio::spawn(async move { engine.send(located, scopes, info, ws, token).await });
                 let result = run.await.unwrap_or_else(|e| SendResult { request, scopes: before.clone(), error: Some(format!("Internal error while sending: {e}")), ..Default::default() });
+                let captured = reqvars::captured(&captures, &result);
                 bg.send(Msg::Sent { tab: tab_id, before: Box::new(before), result: Box::new(result) });
+                bg.apply(move |app| if let Some(r) = app.request_tab_mut(tab_id) && r.result.is_some() { r.view.captured = captured; });
             });
         }
         if let Some(r) = self.request_tab_mut(tab_id) {
@@ -69,6 +81,17 @@ impl AppState {
             r.events.clear();
             if streaming { r.result = None; }
         }
+    }
+
+    /// Generate-code with prompts asked and secret-manager values fetched first.
+    pub fn code_snippet(&mut self) {
+        use crate::views::dialogs::Dialog;
+        if let Some((tab, TabKind::Request(r))) = self.tabs.get(self.active).map(|t| (t.id, &t.kind)) && r.draft.protocol == Protocol::Http {
+            let located = self.located(r.collection.as_deref(), &r.draft);
+            let scopes = self.scopes_of(r.collection.as_deref(), &r.draft.url);
+            if self.hold_for_references(Pending::Code { tab }, &located, &scopes, true) { return; }
+        }
+        match Dialog::code_snippet(self) { Some(d) => self.dialog = Some(d), None => self.toasts.info("Open an HTTP request to generate code") }
     }
 
     pub fn cancel_send(&mut self, tab_id: u64) {
@@ -99,7 +122,7 @@ impl AppState {
                 status: result.response.as_ref().map(|r| r.status), total_ms: result.response.as_ref().map_or(0.0, |r| r.timings.total_ms),
                 response: result.response.clone().filter(|_| self.settings.save_history_responses),
             };
-            if let Err(e) = self.store.append_history(&entry) { self.toasts.error(format!("History not saved: {e}")); }
+            if !self.files.read_only && !self.files.old_layout && let Err(e) = self.store.append_history(&entry) { self.toasts.error(format!("History not saved: {e}")); }
             self.history.insert(0, entry);
         }
         if download && let Some(resp) = &result.response { self.bg.save_as(&crate::views::response::suggested_name(resp), resp.body.clone()); }
@@ -143,22 +166,31 @@ impl AppState {
             }
             changed
         }
-        if let Some(id) = self.ws.active_env.clone()
-            && let Some(e) = self.ws.environments.iter_mut().find(|e| e.id == id)
-            && apply(&mut e.variables, &before.environment, &after.environment)
-        {
-            self.save_environment(&id);
-            self.refresh_env_tab(Some(&id));
+        let written = write_environment(&mut self.ws, collection, &before.environment, &after.environment);
+        if let Some(id) = &written.workspace {
+            self.save_environment(id);
+            self.refresh_env_tab(Some(id));
         }
         if apply(&mut self.ws.globals, &before.globals, &after.globals) {
             self.save_misc();
             self.refresh_env_tab(None);
         }
-        if let Some(id) = collection.map(str::to_owned)
-            && let Some(c) = self.collection_mut(&id)
-            && apply(&mut c.variables, &before.collection, &after.collection)
-        {
+        let Some(id) = collection.map(str::to_owned) else { return };
+        let changed = self.collection_mut(&id).is_some_and(|c| apply(&mut c.variables, &before.collection, &after.collection));
+        if changed || written.collection.is_some() {
             self.save_collection(&id);
+            self.refresh_collection_tab(&id);
+        }
+    }
+
+    /// An open collection editor must not later save stale values over what a send wrote.
+    fn refresh_collection_tab(&mut self, id: &str) {
+        let Some((vars, envs)) = self.collection(id).map(|c| (c.variables.clone(), c.environments.clone())) else { return };
+        for t in &mut self.tabs {
+            if let TabKind::Container(c) = &mut t.kind && c.collection == id && c.folder.is_none() {
+                if c.draft.variables == c.saved.variables { c.draft.variables = vars.clone(); c.saved.variables = vars.clone(); }
+                if c.draft.environments == c.saved.environments { c.draft.environments = envs.clone(); c.saved.environments = envs.clone(); }
+            }
         }
     }
 
@@ -176,14 +208,19 @@ impl AppState {
 
     pub fn fetch_token(&mut self, tab_id: u64, cfg: OAuth2, collection: Option<String>, refresh: bool, cancel: CancellationToken) {
         let cfg = self.scopes_of(collection.as_deref(), "").resolve_all(&cfg).unwrap_or(cfg);
-        let client = self.engine.client.clone();
+        let engine = self.engine.clone();
+        let client = engine.client.clone();
         let bg = self.bg.clone();
+        let leaving = self.files.leaving.clone();
+        let stop = cancel.clone();
+        self.bg.handle.spawn(async move { leaving.cancelled().await; stop.cancel(); });
         self.bg.handle.spawn(async move {
             let result = if refresh {
                 packet_net::oauth2::refresh(&client, &cfg).await
             } else {
                 packet_net::oauth2::acquire(&client, &cfg, |u| { let _ = webbrowser::open(u); }, cancel).await
             };
+            if let Ok(t) = &result { engine.set_shared_token_for(collection.as_deref(), &cfg, t.clone()); }
             bg.send(Msg::Token { tab: tab_id, token: result.map_err(|e| format!("{e:#}")) });
         });
     }

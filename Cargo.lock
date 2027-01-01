@@ -5220,6 +5220,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "url",
  "uuid",
  "zip",
@@ -5238,15 +5239,18 @@ dependencies = [
  "hex",
  "indexmap",
  "keyring",
+ "notify",
  "parking_lot 0.13.0",
  "percent-encoding",
  "rand 0.10.5",
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2 0.11.3",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -5286,6 +5290,7 @@ dependencies = [
  "csv",
  "futures-util",
  "handlebars",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
@@ -5293,6 +5298,7 @@ dependencies = [
  "indexmap",
  "jsonpath-rust",
  "jsonschema",
+ "jsonwebtoken",
  "mime_guess",
  "notify",
  "packet-convert",
@@ -5306,9 +5312,11 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "similar",
  "tokio",
  "tokio-util",
+ "uppsala",
  "url",
  "uuid",
 ]
@@ -8098,6 +8106,12 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "uppsala"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2417c725c7329d4de9e12797a547afe764880b775adce7e23c9abdab993b363f"
 
 [[package]]
 name = "url"

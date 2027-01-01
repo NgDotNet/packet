@@ -13,7 +13,7 @@ fn commands() -> Vec<(&'static str, Action, Icon)> {
     use Action::*;
     let mut v = vec![
         ("New request tab", NewTab, Icon::Plus), ("New collection", NewCollection, Icon::Collections), ("New environment", NewEnvironment, Icon::Env),
-        ("Import", Import, Icon::Import), ("Export", Export, Icon::Export), ("Save", Save, Icon::Save), ("Send request", Send, Icon::Send), ("Cancel request", Cancel, Icon::Stop), ("Generate code snippet", CodeSnippet, Icon::Code),
+        ("Import", Import, Icon::Import), ("Export", Export, Icon::Export), ("Save", Save, Icon::Save), ("Save all", SaveAll, Icon::Save), ("Move tab left", MoveTabLeft, Icon::ChevronRight), ("Move tab right", MoveTabRight, Icon::ChevronRight), ("Send request", Send, Icon::Send), ("Cancel request", Cancel, Icon::Stop), ("Generate code snippet", CodeSnippet, Icon::Code),
         ("Toggle sidebar", ToggleSidebar, Icon::Sidebar), ("Toggle two-pane view", ToggleTwoPane, Icon::Columns), ("Toggle console", ToggleConsole, Icon::Console), ("Find and replace", FindReplace, Icon::Find),
         ("Cookie manager", Cookies, Icon::Cookie), ("Trash", Trash, Icon::Trash), ("Globals", Globals, Icon::Globe), ("Settings", Settings, Icon::Settings), ("Keyboard shortcuts", Shortcuts, Icon::Settings), ("Reopen closed tab", ReopenClosed, Icon::Refresh),
     ];

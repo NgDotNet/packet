@@ -1,0 +1,3 @@
+{ "version": "1", "name": "Shop", "type": "collection", "ignore": ["node_modules", ".git"],
+  "clientCertificates": { "enabled": true, "certs": [{ "domain": "api.test:8443", "type": "cert", "certFilePath": "c.pem", "keyFilePath": "k.pem" }] },
+  "proxy": { "enabled": true, "protocol": "http", "hostname": "proxy.test", "port": 3128, "auth": { "enabled": false, "username": "", "password": "" }, "bypassProxy": "localhost" } }
