@@ -94,7 +94,8 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let handle = runtime.handle().clone();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Packet").with_inner_size(args.size).with_min_inner_size([860.0, 560.0]).with_app_id("dev.packet.app"),
+        viewport: egui::ViewportBuilder::default().with_title("Packet").with_inner_size(args.size).with_min_inner_size([860.0, 560.0]).with_app_id("dev.packet.app")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?),
         persist_window: args.screenshot.is_none(),
         ..Default::default()
     };
