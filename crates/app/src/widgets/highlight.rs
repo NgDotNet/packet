@@ -31,15 +31,28 @@ impl VarCtx {
         let s = &self.scopes;
         let mut seen = HashSet::new();
         let mut out = vec![];
-        for (scope, m) in [("local", &s.local), ("data", &s.data), ("environment", &s.environment), ("collection", &s.collection), ("globals", &s.globals)] {
+        for (scope, m) in [("local", &s.local), ("data", &s.data), ("request", &s.request), ("folder", &s.folder), ("environment", &s.environment), ("collection", &s.collection), ("globals", &s.globals)] {
             for k in m.keys() { if seen.insert(k.clone()) { out.push((k.clone(), scope)); } }
         }
+        for k in s.process.keys() { out.push((format!("process.env.{k}"), ".env")); }
         for k in s.vault.keys() { out.push((format!("vault:{k}"), "vault")); }
         for (k, _) in packet_core::dynvars::ALL { out.push((format!("${k}"), "dynamic")); }
         out
     }
     /// Tooltip text for `{{name}}`.
     pub fn describe(&self, name: &str) -> (bool, String) {
+        if let Some(label) = name.strip_prefix('?') {
+            return (true, format!("Asked for when you send\nPrompt: {}", label.trim()));
+        }
+        if let Some(path) = name.strip_prefix("secret:") {
+            return (true, format!("Fetched from a secret manager when you send\n{path}"));
+        }
+        if let Some(key) = name.strip_prefix("process.env.") {
+            return match self.scopes.process.contains_key(key) {
+                true => (true, "••••••••\nFrom a .env file".into()),
+                false => (false, "Not in a .env file of this workspace or collection.\nOperating system variables are used only if Settings allows it.".into()),
+            };
+        }
         if let Some(k) = name.strip_prefix('$') {
             return match packet_core::dynvars::ALL.iter().find(|x| x.0 == k) {
                 Some((_, d)) => (true, format!("Dynamic variable\n{d}")),
@@ -50,7 +63,8 @@ impl VarCtx {
         match self.scopes.lookup(name) {
             Some((scope, v)) => {
                 let shown = if self.secrets.contains(name) || scope == "vault" { "••••••••".into() } else { v.chars().take(400).collect::<String>() };
-                (true, format!("{shown}\nScope: {scope}"))
+                let from = match scope { "request" => "this request", "folder" => "a folder", "environment" => "the environment", "collection" => "the collection", "globals" => "globals", other => other };
+                (true, format!("{shown}\nFrom {from}"))
             }
             None => (false, "Unresolved variable\nDefine it in the active environment, collection or globals.".into()),
         }

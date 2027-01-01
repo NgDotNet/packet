@@ -4,6 +4,7 @@ pub mod actions;
 pub mod persist;
 pub mod send;
 pub mod tabs;
+pub mod workspace;
 
 use crate::{theme, views, widgets::{confirm::Confirm, highlight::VarCtx, toast::Toasts}};
 use packet_core::{store::{Store, Workspace}, *};
@@ -32,11 +33,13 @@ pub enum Msg {
 pub struct Background { pub handle: tokio::runtime::Handle, tx: mpsc::Sender<Msg>, pub ctx: egui::Context }
 
 impl Background {
-    pub fn send(&self, m: Msg) {
-        let _ = self.tx.send(m);
+    /// False once the state that listened is gone.
+    pub fn send(&self, m: Msg) -> bool {
+        let heard = self.tx.send(m).is_ok();
         self.ctx.request_repaint();
+        heard
     }
-    pub fn apply(&self, f: impl FnOnce(&mut AppState) + Send + 'static) { self.send(Msg::Apply(Box::new(f))) }
+    pub fn apply(&self, f: impl FnOnce(&mut AppState) + Send + 'static) { self.send(Msg::Apply(Box::new(f))); }
     /// Runs `fut` on the runtime and hands its output back to the UI thread.
     pub fn spawn<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static, then: impl FnOnce(&mut AppState, T) + Send + 'static) {
         let bg = self.clone();
@@ -88,7 +91,8 @@ pub struct AppState {
     rx: mpsc::Receiver<Msg>,
     /// False in screenshot/demo mode: the real app directory is never touched.
     pub persist: bool,
-    pub workspaces: Vec<String>,
+    pub workspaces: Vec<packet_core::store::WorkspaceRef>,
+    pub files: workspace::Files,
 
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -125,6 +129,7 @@ pub struct AppState {
     pub data: views::data::State,
 
     pub applied_theme: String,
+    pub asks: views::prompts::State,
 }
 
 impl AppState {
@@ -137,18 +142,19 @@ impl AppState {
         let bg = Background { handle: rt, tx, ctx };
         let mut app = Self {
             store, ws, settings, engine, jar, bg, rx, persist,
-            workspaces: vec![],
+            workspaces: vec![], files: Default::default(),
             tabs: vec![], active: 0, closed: vec![], next_tab_id: 1, back: vec![], forward: vec![], actions: vec![],
             section: Section::Collections, ui: Default::default(), target: None, history: vec![], console: Default::default(),
             toasts: Default::default(), confirm: None, dialog: None, palette: None, sidebar: Default::default(), find: Default::default(), notes: Default::default(), console_view: Default::default(),
             stream: Default::default(), mocks: Default::default(), monitors: Default::default(), runner: Default::default(), performance: Default::default(),
             capture: Default::default(), apispecs: Default::default(), git: Default::default(), vault: Default::default(), ai: Default::default(), data: Default::default(),
-            applied_theme: String::new(),
+            applied_theme: String::new(), asks: Default::default(),
         };
         app.restore();
+        app.attach_workspace();
         views::data::load_into(&mut app);
         views::vault::load(&mut app);
-        if persist { app.load_history(); app.workspaces = Store::list_workspaces(); views::monitors::start(&mut app); }
+        if persist { app.load_history(); app.workspaces = Store::workspaces(); views::monitors::start(&mut app); }
         app
     }
 
@@ -203,18 +209,11 @@ impl AppState {
     pub fn collection_mut(&mut self, id: &str) -> Option<&mut Collection> { self.ws.collections.iter_mut().find(|c| c.id == id) }
     pub fn active_env(&self) -> Option<&Environment> { self.ws.active_env.as_ref().and_then(|id| self.ws.environments.iter().find(|e| &e.id == id)) }
 
-    pub fn save_collection(&mut self, id: &str) {
-        let Some(c) = self.ws.collections.iter().find(|c| c.id == id) else { return };
-        if let Err(e) = self.store.save_collection(c) { self.toasts.error(format!("Collection not saved: {e}")); }
-    }
-    pub fn save_environment(&mut self, id: &str) {
-        let Some(e) = self.ws.environments.iter().find(|c| c.id == id) else { return };
-        if let Err(e) = self.store.save_environment(e) { self.toasts.error(format!("Environment not saved: {e}")); }
-    }
+    // A refused save asks the user; see `workspace.rs`.
+    pub fn save_collection(&mut self, id: &str) { self.try_save_collection(id); }
+    pub fn save_environment(&mut self, id: &str) { self.try_save_environment(id); }
     /// Globals, cookies and active environment.
-    pub fn save_misc(&mut self) {
-        if let Err(e) = self.store.save_misc(&self.ws) { self.toasts.error(format!("Workspace not saved: {e}")); }
-    }
+    pub fn save_misc(&mut self) { self.try_save_misc(); }
     pub fn save_cookies(&mut self) {
         self.ws.cookies = self.jar.0.read().clone();
         self.save_misc();
@@ -234,6 +233,12 @@ impl AppState {
     }
 
     pub fn upsert_request(&mut self, collection: &str, folder: Option<&str>, request: Request) -> bool {
+        if self.refuse_read_only() { return false; }
+        // Checked before memory changes: an old copy must not replace an undecided outside change.
+        if self.files.clashes.iter().any(|c| matches!(c, workspace::Clash::Tab { theirs: workspace::Theirs::Request(t), .. } if t.id == request.id && **t != request)) {
+            self.refuse_undecided();
+            return false;
+        }
         let Some(c) = self.collection_mut(collection) else { return false };
         match c.find_mut(&request.id) {
             Some(Item::Request(r)) => **r = request,
@@ -242,8 +247,7 @@ impl AppState {
                 items.push(Item::Request(Box::new(request)));
             }
         }
-        self.save_collection(collection);
-        true
+        self.try_save_collection(collection)
     }
 
     /// `env == None` writes a global.
@@ -273,9 +277,7 @@ impl AppState {
         if let Some(v) = self.engine.vault.lock().as_ref() {
             scopes.vault = v.secrets.iter().filter(|s| s.enabled).map(|s| (s.name.clone(), s.value.clone())).collect();
         }
-        let secrets = self.active_env().map(|e| e.variables.as_slice()).unwrap_or_default().iter()
-            .chain(&self.ws.globals).chain(c.map(|c| c.variables.as_slice()).unwrap_or_default())
-            .filter(|v| v.secret).map(|v| v.key.clone()).collect();
+        let secrets = views::envtools::secret_names(self, c);
         VarCtx { scopes, secrets, autocomplete: self.settings.variable_autocomplete }
     }
 }

@@ -517,3 +517,40 @@ async fn cheerio_subset() {
         });
     "##).await;
 }
+
+#[tokio::test]
+async fn errors_carry_the_users_line_and_column() {
+    let out = go("const a = 1;\n  nope();").await;
+    assert_eq!(out.error.as_deref(), Some("ReferenceError: nope is not defined (line 2:3)"), "{:?}", out.errors);
+    assert_eq!((out.errors[0].line, out.errors[0].test.as_deref()), (2, None));
+    let out = go("pm.test('t', () => {\n  null.x;\n});\npm.test('a', () => {\n  pm.expect(1).to.equal(2);\n});").await;
+    assert!(out.tests[0].error.as_deref().unwrap().contains("(line 2:"), "{:?}", out.tests);
+    assert_eq!(out.tests[1].error.as_deref(), Some("AssertionError: expected 1 to equal 2"));
+    assert_eq!(out.errors.iter().map(|e| (e.line, e.test.clone().unwrap())).collect::<Vec<_>>(), [(2, "t".to_owned()), (5, "a".to_owned())]);
+    for code in ["setTimeout(() => {\n  boom();\n}, 1);", "pm.sendRequest('https://api.test/x', () => {\n  boom();\n});", "await pm.sendRequest('https://api.test/x');\nboom();"] {
+        let out = go(code).await;
+        assert_eq!(out.errors.first().map(|e| e.line), Some(2), "{code}: {:?}", out.error);
+    }
+    let syntax = go("const a = 1;\nconst = 2;").await;
+    assert_eq!(syntax.errors[0].line, 2, "{:?}", syntax.error);
+}
+
+#[tokio::test]
+async fn stop_run_request_variables_and_api_list() {
+    let mut i = input("pm.execution.stopRun(); console.log(pm.variables.get('v'), pm.variables.replaceIn('{{w}}'), pm.processEnv.has('NOPE'));");
+    i.scopes.request.insert("v".into(), "request".into());
+    i.scopes.folder.insert("w".into(), "folder".into());
+    i.scopes.environment.insert("v".into(), "env".into());
+    let out = go_with(i, Arc::default()).await;
+    assert_eq!((out.error.as_deref(), out.stop_run), (None, true));
+    assert_eq!(out.console[0].text, "request folder false");
+    assert!(!go("1").await.stop_run);
+
+    let names: Vec<&str> = api().iter().map(|a| a.name).collect();
+    let code = format!("const missing = {}.filter(n => {{ let v = globalThis; for (const p of n.split('.')) {{ if (v === undefined || v === null || !(p in Object(v))) return true; v = v[p]; }} return false; }}); console.log(JSON.stringify(missing));", serde_json::to_string(&names).unwrap());
+    let mut i = input(&code);
+    i.phase = Phase::PreRequest;
+    let out = go_with(i, Arc::default()).await;
+    assert_eq!(out.console.last().unwrap().text, "[]", "{:?}", out.error);
+    for a in api() { assert!(a.signature.is_empty() || a.signature.starts_with('('), "{}", a.name); }
+}

@@ -87,8 +87,8 @@ async fn mcp_stdio_lists_masks_and_persists() {
     assert!(replies[1]["result"]["tools"].as_array().unwrap().len() >= 8);
     assert!(!text.contains("tok-very-secret") && !text.contains("Basic abcdef"), "{text}");
     assert_eq!(replies[3]["result"]["isError"], false, "{text}");
-    let saved = std::fs::read_to_string(dir.join("collections").join(format!("{}.json", c.id))).unwrap();
-    assert!(saved.contains("\"new\""), "{saved}");
+    let (_, saved) = Store::open(&dir).unwrap();
+    assert!(saved.collections[0].items.iter().any(|i| i.name() == "new"), "{:?}", saved.collections);
     let _ = std::fs::remove_dir_all(dir);
 }
 

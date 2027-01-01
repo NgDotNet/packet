@@ -1,0 +1,95 @@
+opencollection: 1.0.0
+info:
+  name: Open
+config:
+  environments:
+    - name: Prod
+      color: "#123456"
+      variables:
+        - name: host
+          value: https://a.test
+        - secret: true
+          name: key
+request:
+  headers:
+    - name: X-C
+      value: "1"
+  auth:
+    type: basic
+    username: u
+    password: "{{p}}"
+items:
+  - info:
+      name: Folder
+      type: folder
+      seq: 1
+    request:
+      variables:
+        - name: fv
+          value: "2"
+    items:
+      - info:
+          name: Form
+          type: http
+          seq: 1
+          tags: [a]
+        http:
+          method: POST
+          url: "{{host}}/f"
+          body:
+            type: form-urlencoded
+            data:
+              - name: a
+                value: b
+              - name: c
+                value: d
+                disabled: true
+          auth: inherit
+        runtime:
+          assertions:
+            - expression: res.status
+              operator: eq
+              value: "200"
+          actions:
+            - type: set-variable
+              phase: after-response
+              selector:
+                expression: res.body.t
+                method: jsonq
+              variable:
+                name: t
+                scope: runtime
+          scripts:
+            - type: before-request
+              code: req.setHeader("X-T", bru.getEnvVar("t"));
+            - type: tests
+              code: |-
+                test("ok", () => {
+                  expect(res.status).to.equal(200);
+                });
+        settings:
+          encodeUrl: false
+          timeout: 500
+          followRedirects: false
+        docs: Some docs
+  - info:
+      name: OAuth
+      type: http
+      seq: 2
+    http:
+      method: GET
+      url: https://a.test/o
+      auth:
+        type: oauth2
+        flow: authorization_code
+        authorizationUrl: https://a.test/auth
+        accessTokenUrl: https://a.test/token
+        callbackUrl: http://localhost/cb
+        credentials:
+          clientId: id
+          placement: basic_auth_header
+        scope: read
+        pkce: {}
+        tokenConfig:
+          placement:
+            header: Token

@@ -2,7 +2,7 @@
 use crate::{
     state::{Action, AppState, ContainerSection, ContainerTab, Section, Target},
     theme::pal,
-    views::{auth, dialogs::Dialog, reqsettings, request},
+    views::{auth, collnet, dialogs::Dialog, reqsettings, reqvars, request},
     widgets::{self, Icon, confirm::Confirm, kvtable::Table},
 };
 use packet_core::*;
@@ -21,8 +21,14 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, c: &mut ContainerTab) {
             if is_collection && widgets::button(ui, widgets::Kind::Ghost, Some(Icon::Export), "Export").clicked() { app.dialog = Some(Dialog::export(c.collection.clone(), 0)); }
         });
     });
-    let mut items = vec![(ContainerSection::Overview, "Overview", String::new()), (ContainerSection::Auth, "Authorization", String::new()), (ContainerSection::Scripts, "Scripts", String::new())];
-    if is_collection { items.push((ContainerSection::Variables, "Variables", c.draft.variables.len().to_string())); }
+    let count = |n: usize| if n == 0 { String::new() } else { n.to_string() };
+    let mut items = vec![(ContainerSection::Overview, "Overview", String::new()), (ContainerSection::Auth, "Authorization", String::new()),
+        (ContainerSection::Headers, "Headers", count(c.draft.headers.iter().filter(|h| h.enabled).count())), (ContainerSection::Scripts, "Scripts", String::new()),
+        (ContainerSection::Variables, "Variables", count(c.draft.variables.len() + c.draft.captures.len()))];
+    if is_collection {
+        items.push((ContainerSection::Environments, "Environments", count(c.draft.environments.len())));
+        items.push((ContainerSection::Network, "Network", if c.draft.proxy.is_some() || !c.draft.client_certs.is_empty() { "●".into() } else { String::new() }));
+    }
     items.push((ContainerSection::Settings, "Settings", String::new()));
     if is_collection { items.push((ContainerSection::Versions, "Versions", String::new())); }
     let id = c.folder.clone().unwrap_or_else(|| c.collection.clone());
@@ -39,6 +45,13 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, c: &mut ContainerTab) {
                 ui.horizontal(|ui| { widgets::chip(ui, &format!("{requests} requests"), p.info); widgets::chip(ui, &format!("{folders} folders"), p.violet); });
                 ui.add_space(8.0);
             }
+            let known = reqvars::all_tags(app);
+            ui.horizontal_wrapped(|ui| {
+                widgets::caption(ui, "Tags");
+                reqvars::tags(ui, egui::Id::unique(("ctags", tab)), &mut c.draft.tags, &known, &[]);
+            });
+            widgets::hint(ui, "Requests inside have these tags too.");
+            ui.add_space(6.0);
             request::docs(ui, &mut c.draft.docs);
         }
         ContainerSection::Auth => {
@@ -60,12 +73,29 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, tab: u64, c: &mut ContainerTab) {
             widgets::hint(ui, "These run around every request inside, before the request's own scripts.");
             request::scripts(ui, &mut c.draft.scripts, app.settings.wrap_lines);
         }
-        ContainerSection::Variables => {
+        ContainerSection::Headers => {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                widgets::hint(ui, "Collection variables override globals and are overridden by the environment.");
-                Table::new(egui::Id::unique(("cvars", tab))).vars(&vars).key_label("Variable").show_tight(ui, &mut c.draft.variables);
+                widgets::hint(ui, "Added to every request inside. A request can replace one with a header of the same name, or switch it off with a disabled row.");
+                ui.add_space(6.0);
+                Table::new(egui::Id::unique(("cheaders", tab))).vars(&vars).show_tight(ui, &mut c.draft.headers);
             });
         }
+        ContainerSection::Variables => {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let table = Table::new(egui::Id::unique(("cvars", tab))).vars(&vars).key_label("Variable");
+                if is_collection {
+                    widgets::hint(ui, "Collection variables override globals and are overridden by the environment.");
+                    table.show_tight(ui, &mut c.draft.variables);
+                } else {
+                    widgets::hint(ui, "Seen by the requests in this folder. They override environment and collection values.");
+                    table.single().show_tight(ui, &mut c.draft.variables);
+                }
+                ui.add_space(14.0);
+                reqvars::captures(ui, egui::Id::unique(("ccaptures", tab)), &mut c.draft.captures, &vars, app.active_env().is_none());
+            });
+        }
+        ContainerSection::Environments => collnet::environments(ui, app, c),
+        ContainerSection::Network => { egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| collnet::network(ui, app, c, &vars)); }
         ContainerSection::Settings => {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| reqsettings::editor(ui, &mut c.draft.settings, Some(&app.settings.request)));
         }

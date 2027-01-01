@@ -1,5 +1,5 @@
 //! Top bar: application menu, workspace, universal search and primary actions.
-use crate::{state::{Action, AppState, protocols}, theme::{self, pal}, views::shortcuts, widgets::{self, Icon, icons}};
+use crate::{state::{Action, AppState, protocols}, theme::{self, pal}, views::{dialogs::{Dialog, Prompt, workspaces}, reveal, shortcuts}, widgets::confirm::Confirm, widgets::{self, Icon, icons}};
 use packet_core::{Body, Request, store::Store};
 use eframe::egui::{self, Sense, Stroke, Ui, vec2};
 
@@ -30,6 +30,7 @@ pub fn menu(ui: &mut Ui, app: &mut AppState) {
         ui.set_min_width(230.0);
         item(ui, app, "Save", Save);
         item(ui, app, "Save as…", SaveAs);
+        item(ui, app, "Save all", SaveAll);
         item(ui, app, "Rename", Rename);
         ui.separator();
         item(ui, app, "Find and replace", FindReplace);
@@ -53,6 +54,8 @@ pub fn menu(ui: &mut Ui, app: &mut AppState) {
         item(ui, app, "Next tab", NextTab);
         item(ui, app, "Previous tab", PrevTab);
         item(ui, app, "Reopen closed tab", ReopenClosed);
+        item(ui, app, "Move tab left", MoveTabLeft);
+        item(ui, app, "Move tab right", MoveTabRight);
     });
     ui.menu_button("Help", |ui| {
         ui.set_min_width(230.0);
@@ -92,7 +95,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
         ui.label(theme::semibold("Packet").size(15.0));
         ui.add_space(8.0);
         workspace_picker(ui, app);
-        if widgets::icon_button(ui, Icon::Sidebar, "Toggle sidebar").clicked() { app.actions.push(Action::ToggleSidebar); }
+        if widgets::icon_button(ui, Icon::Sidebar, &shortcuts::tip(ui.ctx(), "Toggle sidebar", Action::ToggleSidebar)).clicked() { app.actions.push(Action::ToggleSidebar); }
 
         // Search box, centred in the window when there is room.
         let w = 340.0_f32.min(ui.available_width() - 260.0);
@@ -107,7 +110,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
             if r.clicked() { app.actions.push(Action::Palette); }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::icon_button_sized(ui, Icon::Settings, "Settings", 30.0, false).clicked() { app.actions.push(Action::Settings); }
+            if widgets::icon_button_sized(ui, Icon::Settings, &shortcuts::tip(ui.ctx(), "Settings", Action::Settings), 30.0, false).clicked() { app.actions.push(Action::Settings); }
             if widgets::icon_button_sized(ui, Icon::Cookie, "Cookies", 30.0, false).clicked() { app.actions.push(Action::Cookies); }
             if widgets::button(ui, widgets::Kind::Secondary, Some(Icon::Import), "Import").clicked() { app.actions.push(Action::Import); }
             let new = widgets::button(ui, widgets::Kind::Primary, Some(Icon::Plus), "New");
@@ -124,18 +127,52 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
 fn workspace_picker(ui: &mut Ui, app: &mut AppState) {
     let name = if app.ws.name.is_empty() { "My workspace".to_string() } else { app.ws.name.clone() };
     let r = widgets::button(ui, widgets::Kind::Ghost, Some(Icon::ChevronDown), &name);
-    egui::Popup::menu(&r).show(|ui| {
-        ui.set_min_width(220.0);
-        for w in app.workspaces.clone() {
-            if ui.radio(w == app.ws.name, &w).clicked() && w != app.ws.name { switch_workspace(app, &w); ui.close(); }
-        }
-        ui.separator();
-        if ui.button("New workspace…").clicked() { app.dialog = Some(crate::views::dialogs::Dialog::new_workspace()); ui.close(); }
-        if ui.button("Open folder as workspace…").clicked() {
-            app.bg.pick_folder(|app, path| open_workspace(app, path, None));
+    egui::Popup::menu(&r).show(|ui| workspace_menu(ui, app));
+}
+
+fn workspace_menu(ui: &mut Ui, app: &mut AppState) {
+    ui.set_min_width(240.0);
+    for w in app.workspaces.clone() {
+        let on = w.path == app.store.root;
+        if ui.radio(on, &w.name).on_hover_text(w.path.display().to_string()).clicked() && !on {
+            if w.external { open_workspace(app, w.path, None); } else { switch_workspace(app, &w.name); }
             ui.close();
         }
-    });
+    }
+    ui.separator();
+    if ui.button("New workspace…").clicked() { app.dialog = Some(Dialog::new_workspace()); ui.close(); }
+    if ui.button("Open folder as workspace…").clicked() {
+        app.bg.pick_folder(|app, path| {
+            if !app.persist { return app.toasts.info("Workspaces are fixed in demo mode"); }
+            if let Err(e) = Store::remember_workspace(&path) { app.toasts.error(format!("The folder will not stay in the list: {e:#}")); }
+            open_workspace(app, path, None);
+            // The settings hold the list of added folders.
+            app.settings.workspace_dirs = Store::load_settings().workspace_dirs;
+        });
+        ui.close();
+    }
+    if ui.button("Rename workspace…").clicked() {
+        app.dialog = Some(Dialog::Prompt { title: "Rename workspace", value: app.ws.name.clone(), kind: Prompt::RenameWorkspace });
+        ui.close();
+    }
+    let added: Vec<_> = app.workspaces.iter().filter(|w| w.external).cloned().collect();
+    if !added.is_empty() {
+        ui.menu_button("Remove from list", |ui| {
+            for w in added {
+                if ui.button(&w.name).on_hover_text("The files stay in the folder").clicked() {
+                    workspaces::forget(app, &w.path);
+                    app.settings.workspace_dirs = Store::load_settings().workspace_dirs;
+                    ui.close();
+                }
+            }
+        });
+    }
+    ui.separator();
+    if ui.button("Back up to ZIP…").clicked() { app.dialog = Some(Dialog::Backup { include: false }); ui.close(); }
+    if ui.button("Restore from ZIP…").clicked() { workspaces::pick_restore(app); ui.close(); }
+    ui.separator();
+    if ui.button(reveal::REVEAL).clicked() { reveal::reveal(app, app.store.root.clone()); ui.close(); }
+    if ui.button(reveal::TERMINAL).clicked() { reveal::terminal(app, app.store.root.clone()); ui.close(); }
 }
 
 pub fn switch_workspace(app: &mut AppState, name: &str) {
@@ -143,15 +180,36 @@ pub fn switch_workspace(app: &mut AppState, name: &str) {
     open_workspace(app, Store::app_dir().join("workspaces").join(name), Some(name.to_string()));
 }
 
+/// Replaces the whole state with that of another (or a freshly loaded) workspace.
+pub fn install(app: &mut AppState, store: Store, ws: packet_core::store::Workspace) {
+    app.shutdown();
+    let mut fresh = AppState::new(store, ws, app.settings.clone(), app.bg.handle.clone(), app.bg.ctx.clone(), app.persist);
+    // Anything already on its way to the old state is dropped with it.
+    fresh.files.update = std::mem::take(&mut app.files.update);
+    fresh.files.update.checking = false;
+    fresh.engine.vault = Default::default();
+    *app = fresh;
+}
+
 pub fn open_workspace(app: &mut AppState, path: std::path::PathBuf, name: Option<String>) {
+    ask_before_leaving(app, move |app| leave_for(app, path, name));
+}
+
+/// Runs `go`, after asking when unsaved editors would be lost by leaving the workspace.
+pub fn ask_before_leaving(app: &mut AppState, go: impl FnOnce(&mut AppState) + 'static) {
+    let lost = app.unsaved_editors();
+    if lost.is_empty() { return go(app); }
+    app.confirm = Some(Confirm::new("Leave and lose unsaved changes?", format!("Not saved: {}.", lost.join(", ")), "Leave anyway", go).danger());
+}
+
+fn leave_for(app: &mut AppState, path: std::path::PathBuf, name: Option<String>) {
     app.save_ui_state();
-    match Store::open(&path) {
+    match crate::state::workspace::load(&path) {
         Ok((store, mut ws)) => {
-            if ws.name.is_empty() { ws.name = name.clone().unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()); }
-            let mut fresh = AppState::new(store, ws, app.settings.clone(), app.bg.handle.clone(), app.bg.ctx.clone(), app.persist);
-            if app.persist && let Some(n) = name { let _ = std::fs::write(Store::app_dir().join("last_workspace"), n); }
-            fresh.engine.vault = Default::default();
-            *app = fresh;
+            if let Some(n) = name { ws.name = n; }
+            install(app, store, ws);
+            // Not remembered until it can be opened as it is.
+            workspaces::remember_last(app);
         }
         Err(e) => app.toasts.error(format!("Could not open workspace: {e:#}")),
     }

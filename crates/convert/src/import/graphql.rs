@@ -64,7 +64,14 @@ fn sample(types: &Types, t: &Type<String>, depth: usize, budget: &mut usize) -> 
                     if depth >= DEPTH {
                         return json!({});
                     }
-                    Value::Object(fields.iter().map(|(k, t)| (k.to_string(), sample(types, t, depth + 1, budget))).collect())
+                    let mut out = Map::new();
+                    for (k, t) in fields {
+                        if *budget == 0 {
+                            break;
+                        }
+                        out.insert((*k).to_string(), sample(types, t, depth + 1, budget));
+                    }
+                    Value::Object(out)
                 } else {
                     json!("")
                 }
@@ -77,14 +84,24 @@ fn sample(types: &Types, t: &Type<String>, depth: usize, budget: &mut usize) -> 
 fn selection(types: &Types, ty: &str, depth: usize, indent: usize, seen: &mut Vec<String>, budget: &mut usize) -> Option<String> {
     let pad = "  ".repeat(indent);
     if let Some(members) = types.unions.get(ty) {
+        // a union may name itself or another union
+        if depth >= DEPTH || seen.iter().any(|s| s == ty) {
+            return None;
+        }
+        seen.push(ty.to_owned());
         let mut out = format!("{pad}__typename\n");
         for m in members {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
             if let Some(body) = selection(types, m, depth, indent + 1, seen, budget)
                 && !body.is_empty()
             {
                 out.push_str(&format!("{pad}... on {m} {{\n{body}{pad}}}\n"));
             }
         }
+        seen.pop();
         return Some(out);
     }
     let Some(fields) = types.objects.get(ty) else { return Some(String::new()) };
@@ -97,11 +114,11 @@ fn selection(types: &Types, ty: &str, depth: usize, indent: usize, seen: &mut Ve
         if *budget == 0 {
             break;
         }
+        *budget -= 1;
         // fields with required arguments cannot be selected without inventing variables
         if f.arguments.iter().any(|a| matches!(a.value_type, Type::NonNullType(_)) && a.default_value.is_none()) || deprecated(f) {
             continue;
         }
-        *budget -= 1;
         let target = named(&f.field_type);
         if types.objects.contains_key(target) || types.unions.contains_key(target) {
             if let Some(body) = selection(types, target, depth + 1, indent + 1, seen, budget) {
@@ -151,12 +168,16 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
     }
     let mut w = vec![];
     let mut c = Collection { name: name.into(), variables: vec![var("baseUrl", "http://localhost:4000/graphql")], ..Default::default() };
-    let mut total = 0usize;
+    let (mut total, mut output) = (0usize, 0usize);
     for (kind, root) in ["query", "mutation", "subscription"].iter().zip(&roots) {
         let Some(fields) = types.objects.get(root.as_str()) else { continue };
         let folder = root.clone();
         for f in fields {
             total += 1;
+            if output > 32 << 20 {
+                w.push("the schema expands too far; only part of it was imported".into());
+                break;
+            }
             if total > 1000 {
                 w.push("only the first 1000 operations were imported".into());
                 break;
@@ -164,7 +185,7 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
             let mut budget = FIELD_BUDGET;
             let mut vars = Map::new();
             let (mut decl, mut args) = (vec![], vec![]);
-            for a in &f.arguments {
+            for a in f.arguments.iter().take(100) {
                 decl.push(format!("${}: {}", a.name, render(&a.value_type)));
                 args.push(format!("{}: ${}", a.name, a.name));
                 vars.insert(a.name.clone(), sample(&types, &a.value_type, 0, &mut budget));
@@ -186,6 +207,7 @@ pub fn import(name: &str, text: &str) -> Result<Imported> {
                 body: Body::GraphQl { query, variables: if vars.is_empty() { String::new() } else { pretty(&Value::Object(vars)) }, operation: op },
                 ..Default::default()
             };
+            output += match &r.body { Body::GraphQl { query, variables, .. } => query.len() + variables.len(), _ => 0 } + r.docs.len();
             if deprecated(f) {
                 w.push(format!("{} is deprecated", f.name));
             }

@@ -1,0 +1,99 @@
+meta {
+  name: Create user
+  type: http
+  seq: 2
+  tags: [
+    smoke
+    users
+  ]
+}
+
+post {
+  url: {{base}}/users/:org?dry=1
+  body: json
+  auth: inherit
+}
+
+params:query {
+  dry: 1
+  ~trace: {{?Trace id}}
+}
+
+params:path {
+  org: acme
+}
+
+headers {
+  @description('who asks')
+  "X Who": {{process.env.WHO}}
+}
+
+body:json {
+  {
+    "name": "A {b} 'c'",
+    "nested": {
+    }
+  }
+}
+
+assert {
+  res.status: eq 201
+  res.body.id: isNumber
+  ~res.responseTime: lt 500
+}
+
+script:post-response {
+  const { id } = res.getBody(); // res.getBody stays in comments
+  bru.setEnvVar("id", id);
+  bru.sleep(10);
+}
+
+tests {
+  test("created", () => expect(res.getStatus()).to.equal(201));
+}
+
+settings {
+  encodeUrl: true
+  timeout: 0
+}
+
+docs {
+  Creates a user.
+  
+  Second paragraph.
+}
+
+example {
+  name: created
+  description: '''
+    two
+    lines
+  '''
+  
+  request: {
+    url: {{base}}/users
+    method: post
+    mode: json
+    body:json: {
+      {"a":1}
+    }
+  }
+  
+  response: {
+    headers: {
+      content-type: application/json
+    }
+  
+    status: {
+      code: 201
+      text: Created
+    }
+  
+    body: {
+      type: json
+      content: '''
+        {"id": 7}
+      '''
+    }
+  }
+}

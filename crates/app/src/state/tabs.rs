@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub enum ReqSection { #[default] Params, Auth, Headers, Body, Scripts, Settings, Docs, Notes }
+pub enum ReqSection { #[default] Params, Auth, Headers, Body, Scripts, Variables, Checks, Settings, Docs, Notes }
 
 pub struct RequestTab {
     /// Owning collection, when saved in one.
@@ -41,10 +41,12 @@ impl RequestTab {
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub struct Container { pub name: String, pub docs: String, pub auth: Auth, pub scripts: Scripts, pub settings: RequestSettings, pub variables: Vec<Variable> }
+pub struct Container { pub name: String, pub docs: String, pub auth: Auth, pub scripts: Scripts, pub settings: RequestSettings, pub variables: Vec<Variable>, pub headers: Vec<KeyValue>, pub captures: Vec<Capture>, pub tags: Vec<String>,
+    /// Collections only.
+    pub environments: Vec<Environment>, pub client_certs: Vec<ClientCert>, pub proxy: Option<ProxySettings> }
 
 #[derive(Clone, Copy, PartialEq, Default)]
-pub enum ContainerSection { #[default] Overview, Auth, Scripts, Variables, Settings, Versions, Notes }
+pub enum ContainerSection { #[default] Overview, Auth, Headers, Scripts, Variables, Environments, Network, Settings, Versions, Notes }
 
 pub struct ContainerTab { pub collection: Id, pub folder: Option<Id>, pub draft: Container, pub saved: Container, pub section: ContainerSection }
 
@@ -193,9 +195,9 @@ impl AppState {
     pub fn container_data(&self, collection: &str, folder: Option<&str>) -> Option<Container> {
         let c = self.collection(collection)?;
         match folder {
-            None => Some(Container { name: c.name.clone(), docs: c.docs.clone(), auth: c.auth.clone(), scripts: c.scripts.clone(), settings: c.settings.clone(), variables: c.variables.clone() }),
+            None => Some(Container { name: c.name.clone(), docs: c.docs.clone(), auth: c.auth.clone(), scripts: c.scripts.clone(), settings: c.settings.clone(), variables: c.variables.clone(), headers: c.headers.clone(), captures: c.captures.clone(), tags: c.tags.clone(), environments: c.environments.clone(), client_certs: c.client_certs.clone(), proxy: c.proxy.clone() }),
             Some(f) => match c.find(f)? {
-                Item::Folder(f) => Some(Container { name: f.name.clone(), docs: f.docs.clone(), auth: f.auth.clone(), scripts: f.scripts.clone(), settings: f.settings.clone(), variables: vec![] }),
+                Item::Folder(f) => Some(Container { name: f.name.clone(), docs: f.docs.clone(), auth: f.auth.clone(), scripts: f.scripts.clone(), settings: f.settings.clone(), variables: f.variables.clone(), headers: f.headers.clone(), captures: f.captures.clone(), tags: f.tags.clone(), ..Default::default() }),
                 Item::Request(_) => None,
             },
         }
@@ -208,7 +210,7 @@ impl AppState {
         }
         let data = match env {
             Some(id) => match self.ws.environments.iter().find(|e| e.id == id) { Some(e) => e.clone(), None => return },
-            None => Environment { id: "globals".into(), name: "Globals".into(), variables: self.ws.globals.clone() },
+            None => Environment { id: "globals".into(), name: "Globals".into(), variables: self.ws.globals.clone(), ..Default::default() },
         };
         let tab = EnvTab { env: env.map(Into::into), draft: data.clone(), saved: data };
         self.push_tab(TabKind::Env(Box::new(tab)), !pin);
@@ -265,6 +267,10 @@ impl AppState {
     /// Returns false when nothing was written (a destination is needed, or writing failed).
     /// `close_after` closes the tab once a "Save as" dialog completes.
     pub fn save_tab(&mut self, i: usize, close_after: Option<u64>) -> bool {
+        let Some(id) = self.tabs.get(i).map(|t| t.id) else { return false };
+        self.sync_outside();
+        if self.tab_clash(id) { self.files.show_clash = true; return false; }
+        let Some(i) = self.tab_index(id) else { return false };
         let Some(tab) = self.tabs.get_mut(i) else { return false };
         tab.preview = false;
         let tab_id = tab.id;
@@ -282,27 +288,35 @@ impl AppState {
             }
             TabKind::Container(c) => {
                 let (coll, folder, d) = (c.collection.clone(), c.folder.clone(), c.draft.clone());
-                c.saved = d.clone();
+                if self.refuse_read_only() { return false; }
+                let data = d.clone();
                 let Some(col) = self.collection_mut(&coll) else { return false };
                 match folder {
-                    None => { col.name = d.name; col.docs = d.docs; col.auth = d.auth; col.scripts = d.scripts; col.settings = d.settings; col.variables = d.variables; }
+                    None => { col.name = d.name; col.docs = d.docs; col.auth = d.auth; col.scripts = d.scripts; col.settings = d.settings; col.variables = d.variables; col.headers = d.headers; col.captures = d.captures; col.tags = d.tags; col.environments = d.environments; col.client_certs = d.client_certs; col.proxy = d.proxy; }
                     Some(f) => match col.find_mut(&f) {
-                        Some(Item::Folder(f)) => { f.name = d.name; f.docs = d.docs; f.auth = d.auth; f.scripts = d.scripts; f.settings = d.settings; }
+                        Some(Item::Folder(f)) => { f.name = d.name; f.docs = d.docs; f.auth = d.auth; f.scripts = d.scripts; f.settings = d.settings; f.variables = d.variables; f.headers = d.headers; f.captures = d.captures; f.tags = d.tags; }
                         _ => return false,
                     },
                 }
-                self.save_collection(&coll);
+                if !self.try_save_collection(&coll) { return false; }
+                if let Some(TabKind::Container(c)) = self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) { c.saved = data; }
             }
             TabKind::Env(e) => {
-                e.saved = e.draft.clone();
                 let (env, data) = (e.env.clone(), e.draft.clone());
-                match env {
-                    Some(id) => {
-                        if let Some(x) = self.ws.environments.iter_mut().find(|x| x.id == id) { *x = data; }
-                        self.save_environment(&id);
+                if self.refuse_read_only() { return false; }
+                let written = match env {
+                    Some(env) => {
+                        match self.ws.environments.iter_mut().find(|x| x.id == env) {
+                            Some(x) => *x = data.clone(),
+                            // A copy, or one deleted outside: saving creates it.
+                            None => self.ws.environments.push(data.clone()),
+                        }
+                        self.try_save_environment(&env)
                     }
-                    None => { self.ws.globals = data.variables; self.save_misc(); }
-                }
+                    None => { self.ws.globals = data.variables.clone(); self.try_save_misc() }
+                };
+                if !written { return false; }
+                if let Some(TabKind::Env(e)) = self.tabs.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) { e.saved = data; }
             }
             TabKind::Taken => return false,
         }

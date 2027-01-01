@@ -29,6 +29,18 @@ pub struct Client {
     pub jar: crate::cookies::Jar,
     /// Keep-alive connections, shared by clones.
     pool: Option<Arc<pool::Pool>>,
+    guard: Option<RedirectGuard>,
+}
+
+/// For a redirect target, the values (secrets) that must not be sent there.
+pub type RedirectGuard = Arc<dyn Fn(&::url::Url) -> Vec<String> + Send + Sync>;
+
+/// App settings as seen by requests of a collection with its own certificates or proxy.
+pub fn collection_settings(app: &AppSettings, certs: &[ClientCert], proxy: Option<&ProxySettings>) -> AppSettings {
+    let mut s = app.clone();
+    s.client_certs.splice(0..0, certs.iter().cloned());
+    if let Some(p) = proxy { s.proxy = p.clone(); }
+    s
 }
 
 /// Final URL with params and path variables applied.
@@ -49,6 +61,21 @@ fn user_headers(req: &Request) -> anyhow::Result<Vec<KeyValue>> {
         out.push(KeyValue::new(key, h.value.trim()));
     }
     Ok(out)
+}
+
+/// Drops headers and auth that carry a forbidden value; a body or URL that does cannot be edited, so it stops there.
+async fn withhold(st: &mut State, next: &::url::Url, forbidden: &[String]) -> anyhow::Result<()> {
+    if forbidden.is_empty() { return Ok(()); }
+    let holds = |s: &str| forbidden.iter().any(|f| s.contains(f.as_str()));
+    st.headers.retain(|h| !holds(&h.value));
+    let auth = serde_json::to_string(&st.auth)?;
+    if forbidden.iter().any(|f| serde_json::to_string(f).is_ok_and(|q| auth.contains(&q[1..q.len() - 1]))) { st.auth = Auth::None; }
+    let body = st.payload.bytes().await?;
+    let text = String::from_utf8_lossy(&body);
+    let form = || ::url::form_urlencoded::parse(&body).any(|(k, v)| holds(&k) || holds(&v));
+    let url = percent_encoding::percent_decode_str(next.as_str()).decode_utf8_lossy();
+    anyhow::ensure!(!holds(&text) && !form() && !holds(&url), "redirect to '{}' refused: it would send a secret that is not allowed for that host", next.host_str().unwrap_or_default());
+    Ok(())
 }
 
 /// Everything about one outgoing exchange that can change between redirects.
@@ -76,7 +103,20 @@ pub(crate) struct Opened {
 }
 
 impl Client {
-    pub fn new(settings: AppSettings, jar: crate::cookies::Jar) -> Self { Self { settings: settings.into(), jar, pool: Some(Default::default()) } }
+    pub fn new(settings: AppSettings, jar: crate::cookies::Jar) -> Self { Self { settings: settings.into(), jar, pool: Some(Default::default()), guard: None } }
+
+    /// This client with a collection's certificates (tried before the app-wide ones) and proxy. The cookie jar and
+    /// pool stay shared: pool keys include the certificate and proxy, so connections never cross between them.
+    pub fn for_collection(&self, certs: &[ClientCert], proxy: Option<&ProxySettings>) -> Self {
+        let mut out = self.clone();
+        if !certs.is_empty() || proxy.is_some() { out.settings = Arc::new(collection_settings(&self.settings, certs, proxy)); }
+        out
+    }
+
+    pub fn with_redirect_guard(mut self, guard: RedirectGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
 
     /// Opens a new connection for every send, so that timings include DNS, TCP and TLS.
     pub fn without_pool(mut self) -> Self {
@@ -316,8 +356,11 @@ impl Client {
             }
             drop_header(&mut st.headers, "referer");
             if !rs.strip_referer_on_redirect.unwrap_or(false) && !(url.scheme() == "https" && next.scheme() == "http") {
-                st.headers.push(KeyValue::new("Referer", url.as_str()));
+                // Another origin learns where the request came from, not the path or query.
+                let referer = if url.origin() == next.origin() { url.to_string() } else { format!("{}/", url.origin().ascii_serialization()) };
+                st.headers.push(KeyValue::new("Referer", referer));
             }
+            if let Some(guard) = &self.guard { withhold(&mut st, &next, &guard(&next)).await?; }
             st.url = next;
             st.raw = None;
         }

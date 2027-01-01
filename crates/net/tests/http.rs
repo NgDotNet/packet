@@ -637,3 +637,23 @@ async fn header_limit_and_strictness() {
     let small = RequestSettings { max_header_bytes: Some(20), ..lenient };
     assert!(c.send(&get(addr), &Auth::None, &small, CancellationToken::new()).await.unwrap_err().to_string().contains("exceed 20 bytes"));
 }
+
+#[tokio::test]
+async fn collection_certificates_do_not_share_pooled_connections() {
+    let (addr, count) = serve(Some(tls_acceptor(true)), |_| async { res(200, "in") }).await;
+    let mut s = settings();
+    (s.ca_enabled, s.ca_file) = (true, fixture("ca.pem"));
+    let app = Client::new(s, Jar::default());
+    let cert = ClientCert { host: "127.0.0.1".into(), crt: fixture("client.pem"), key: fixture("client.key"), ..Default::default() };
+    let with_cert = app.for_collection(std::slice::from_ref(&cert), None);
+    let url = format!("https://{addr}/");
+    assert_eq!(send(&with_cert, &get(url.clone())).await.unwrap().text(), "in");
+    assert_eq!(send(&with_cert, &get(url.clone())).await.unwrap().text(), "in");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // The same pool, but without the certificate the authenticated connection must not be reused.
+    assert!(send(&app, &get(url.clone())).await.is_err());
+    // A collection certificate wins over an app-wide one for the same host.
+    let mut broken = (*app.settings).clone();
+    broken.client_certs = vec![ClientCert { crt: "/nonexistent".into(), ..cert.clone() }];
+    assert_eq!(send(&Client::new(broken, Jar::default()).for_collection(&[cert], None), &get(url)).await.unwrap().text(), "in");
+}

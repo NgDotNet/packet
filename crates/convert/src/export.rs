@@ -1,5 +1,8 @@
 //! Collection v2.1, environment and OpenAPI 3.0 writers.
+use crate::declare;
 use crate::util::*;
+mod bruno;
+pub use bruno::{Files, bruno_folder, bruno_json, bruno_zip, opencollection};
 use packet_core::*;
 use serde_json::{Map, Value, json};
 
@@ -114,7 +117,16 @@ fn oauth2(c: &OAuth2) -> Value {
     }
     for (k, list) in [("authRequestParams", &c.auth_params), ("tokenRequestParams", &c.token_params), ("refreshRequestParams", &c.refresh_params)] {
         if !list.is_empty() {
-            let v: Vec<Value> = list.iter().map(|x| json!({ "key": x.key, "value": x.value, "enabled": x.enabled, "description": x.description })).collect();
+            let prefix = if k == "tokenRequestParams" { "token" } else { "refresh" };
+            let v: Vec<Value> = list.iter().map(|x| {
+                let mut o = json!({ "key": x.key, "value": x.value, "enabled": x.enabled, "description": x.description });
+                match c.param_places.get(&format!("{prefix}:{}", x.key)).filter(|_| k != "authRequestParams") {
+                    Some(Placement::Header) => put(&mut o, "send_as", "request_header"),
+                    Some(Placement::Query) => put(&mut o, "send_as", "request_url"),
+                    _ => {}
+                }
+                o
+            }).collect();
             rows.push((k, Value::Array(v).to_string().into()));
         }
     }
@@ -122,6 +134,13 @@ fn oauth2(c: &OAuth2) -> Value {
         if !list.is_empty() {
             rows.push((k, json!(list).to_string().into()));
         }
+    }
+    // no counterpart elsewhere; other tools ignore unknown rows
+    if !c.credentials_id.is_empty() {
+        rows.push(("credentialsId", c.credentials_id.clone().into()));
+    }
+    if !c.auto_fetch {
+        rows.push(("autoFetchToken", "false".into()));
     }
     auth_rows("oauth2", rows)
 }
@@ -292,8 +311,53 @@ fn item(i: &Item) -> Value {
     }
 }
 
+/// Adds what v2.1 has no field for to the exported items, walking them alongside the model.
+fn extend(out: &mut [Value], items: &[Item], inherited: &[KeyValue], path: &str, w: &mut Vec<String>) {
+    for (o, i) in out.iter_mut().zip(items) {
+        let what = format!("{path}{}", i.name());
+        match i {
+            Item::Folder(f) => {
+                if !f.variables.is_empty() {
+                    o["variable"] = f.variables.iter().map(variable).collect::<Vec<_>>().into();
+                }
+                let x = declare::Extra { captures: &f.captures, asserts: &[], variables: &f.variables, tags: &f.tags, headers: &f.headers };
+                declare::apply(o, &x, &[], true, &what, w);
+                let all: Vec<KeyValue> = inherited.iter().chain(&f.headers).cloned().collect();
+                if let Some(children) = o["item"].as_array_mut() {
+                    extend(children, &f.items, &all, &format!("{what}/"), w);
+                }
+            }
+            Item::Request(r) => {
+                let located = Located { headers: inherited.to_vec(), request: (**r).clone(), ..Default::default() };
+                let merged = located.merged_headers();
+                let added = &merged[..merged.len() - r.headers.len()];
+                if !added.is_empty() {
+                    o["request"]["header"] = kvs(&merged).into();
+                }
+                if !r.variables.is_empty() {
+                    o["variable"] = r.variables.iter().map(variable).collect::<Vec<_>>().into();
+                }
+                let x = declare::Extra { captures: &r.captures, asserts: &r.asserts, variables: &r.variables, tags: &r.tags, headers: &[] };
+                declare::apply(o, &x, added, true, &what, w);
+                if r.examples.iter().any(|e| !e.rules.is_empty() || !e.description.is_empty()) {
+                    w.push(format!("{what}: mock rules and descriptions of examples are not exported"));
+                }
+                if bruno::has_literal_secret(&r.auth) {
+                    w.push(format!("{what}: the export contains authentication credentials in plain text"));
+                }
+            }
+        }
+    }
+}
+
 /// Collection v2.1 JSON, importable by other tools.
 pub fn collection_v21(c: &Collection) -> String {
+    collection_v21_with_warnings(c).0
+}
+
+/// [`collection_v21`] plus what the format could not express.
+pub fn collection_v21_with_warnings(c: &Collection) -> (String, Vec<String>) {
+    let mut w = vec![];
     let mut info = json!({ "_postman_id": c.id, "name": c.name, "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" });
     put_str(&mut info, "description", &c.docs);
     let mut o = json!({ "info": info, "item": c.items.iter().map(item).collect::<Vec<_>>() });
@@ -311,7 +375,20 @@ pub fn collection_v21(c: &Collection) -> String {
     if let Some(s) = settings(&c.settings) {
         put(&mut o, "protocolProfileBehavior", s);
     }
-    tab_json(&o)
+    if let Some(items) = o["item"].as_array_mut() {
+        extend(items, &c.items, &c.headers, "", &mut w);
+    }
+    let x = declare::Extra { captures: &c.captures, asserts: &[], variables: &[], tags: &c.tags, headers: &c.headers };
+    declare::apply(&mut o, &x, &[], false, &c.name, &mut w);
+    if bruno::has_literal_secret(&c.auth) {
+        w.push(format!("{}: the export contains authentication credentials in plain text", c.name));
+    }
+    for (lost, what) in [(!c.environments.is_empty(), "collection environments (export each one separately)"), (!c.client_certs.is_empty(), "client certificates"), (c.proxy.is_some(), "proxy settings"), (c.spec.is_some(), "the OpenAPI link")] {
+        if lost {
+            w.push(format!("{}: {what} are not part of a v2.1 collection", c.name));
+        }
+    }
+    (tab_json(&o), w)
 }
 
 fn env_values(vars: &[Variable]) -> Vec<Value> {

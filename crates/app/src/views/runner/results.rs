@@ -1,5 +1,5 @@
 //! Right column: live results, step detail, exports and saved runs.
-use super::{Filter, Saved, State, StepView};
+use super::{Filter, Saved, State, StepView, View, detail};
 use crate::{state::AppState, theme::{self, pal}, views::{pagekit as kit, response::{size_text, time_text}}, widgets::{self, Icon, bigtext, highlight::Lang}};
 use packet_engine::runner;
 use eframe::egui::{self, RichText, Stroke, Ui, vec2};
@@ -59,6 +59,9 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
         ui.add(egui::ProgressBar::new(frac.min(1.0)).desired_height(16.0).fill(theme::mix(p.bg, p.accent, 0.55)).text(RichText::new(text).size(11.0)));
     }
     if let Some(e) = &run.error { kit::warning(ui, p.error, e); }
+    if let Some(name) = run.report.as_ref().and_then(|r| r.stopped_by.as_ref()) {
+        kit::warning(ui, p.warn, &format!("A script in \u{201c}{name}\u{201d} stopped the run. Requests after it were not sent."));
+    }
     let report = run.report.clone();
     ui.horizontal(|ui| {
         widgets::segmented(ui, &mut s.filter, &[(Filter::All, "All"), (Filter::Failed, "Failed"), (Filter::Passed, "Passed"), (Filter::Skipped, "Skipped")]);
@@ -111,6 +114,9 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
     let Some(i) = s.selected.filter(|i| *i < run.steps.len()) else { return };
     ui.separator();
     let step = &run.steps[i];
+    // A jump to a missing request is listed here but has no entry in the report.
+    let unlisted = |s: &StepView| s.result.skipped && s.result.error.as_deref().is_some_and(|e| e.starts_with("setNextRequest"));
+    let kept = run.report.as_ref().filter(|_| !unlisted(step)).and_then(|r| r.steps.get(run.steps[..i].iter().filter(|s| !unlisted(s)).count())).and_then(|s| s.detail.as_ref());
     let mut close = false;
     ui.horizontal(|ui| {
         ui.label(theme::semibold(&step.name).size(13.5));
@@ -131,6 +137,14 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
             ui.label(RichText::new(mark).monospace().size(10.5).color(color));
             ui.add(egui::Label::new(RichText::new(match &t.error { Some(e) => format!("{}: {e}", t.name), None => t.name.clone() }).size(12.0)).truncate());
         });
+    }
+    if let Some(d) = kept {
+        widgets::segmented(ui, &mut s.view, &[(View::Body, "Response body"), (View::Request, "Request"), (View::Response, "Response")]);
+        match s.view {
+            View::Body => {}
+            View::Request => return detail::request(ui, d),
+            View::Response => return detail::response(ui, d),
+        }
     }
     let Some(resp) = &step.result.response else { return };
     let room = (ui.available_height() - 2.0).max(150.0);
@@ -212,6 +226,17 @@ pub fn history(ui: &mut Ui, app: &mut AppState, s: &mut State) {
                 if broke.is_empty() && fixed.is_empty() { widgets::hint(ui, "No request changed between passing and failing."); }
                 for n in broke { ui.label(RichText::new(format!("Newly failing: {n}")).color(p.error)); }
                 for n in fixed { ui.label(RichText::new(format!("Fixed: {n}")).color(p.success)); }
+            }
+        }
+        if let Some(name) = &r.stopped_by { ui.label(RichText::new(format!("Stopped early by a script in \u{201c}{name}\u{201d}.")).color(p.warn)); }
+        let detailed: Vec<&runner::Step> = r.steps.iter().filter(|s| s.detail.is_some()).take(200).collect();
+        if !detailed.is_empty() {
+            ui.add_space(8.0);
+            widgets::caption(ui, "Headers and bodies");
+            for (n, st) in detailed.into_iter().enumerate() {
+                egui::CollapsingHeader::new(format!("{}. {} {}  {}", st.iteration + 1, st.method, st.name, st.status)).id_salt(("runner-saved", &h.id, n)).show(ui, |ui| {
+                    if let Some(d) = &st.detail { detail::request(ui, d); detail::response(ui, d); }
+                });
             }
         }
         let failures: Vec<&runner::Step> = r.steps.iter().filter(|s| s.error.is_some() || s.tests.iter().any(|t| !t.passed && !t.skipped)).take(50).collect();

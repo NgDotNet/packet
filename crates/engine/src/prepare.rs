@@ -28,8 +28,12 @@ pub(crate) fn body_bytes(body: &Body) -> Vec<u8> {
 }
 
 pub(crate) fn prepare(engine: &Engine, located: &Located, scopes: &Scopes) -> anyhow::Result<Request> {
+    let located = &send::effective(located.clone());
     let mut scopes = scopes.clone();
-    scopes.vault = engine.vault_for(&host_of(&located.request.url, &scopes));
+    send::enter(&mut scopes, located);
+    let host = host_of(&located.request.url, &scopes);
+    scopes.vault = engine.vault_for(&host);
+    scopes.external.retain(|reference, _| secretmgr::allowed(engine, reference, &host));
     let mut req: Request = scopes.resolve_all(&located.request)?;
     let auth_cfg: Auth = scopes.resolve_all(&located.auth)?;
     let web = matches!(req.protocol, Protocol::Http | Protocol::WebSocket { .. } | Protocol::SocketIo { .. });

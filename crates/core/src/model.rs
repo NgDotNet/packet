@@ -63,6 +63,12 @@ pub struct OAuth2 {
     pub header_prefix: String, pub placement: Placement, pub use_id_token: bool, pub auto_refresh: bool,
     pub auth_params: Vec<KeyValue>, pub token_params: Vec<KeyValue>, pub refresh_params: Vec<KeyValue>,
     pub resources: Vec<String>, pub audiences: Vec<String>, pub token: OAuth2Token,
+    /// Where extra token/refresh parameters go when not in the body. Keys: `token:<name>`, `refresh:<name>`.
+    pub param_places: IndexMap<String, Placement>,
+    /// Non-empty: every auth config with the same id shares one token (held by the engine, not in the file).
+    pub credentials_id: String,
+    /// Get a token when sending without one, including browser grants (interactive callers only).
+    pub auto_fetch: bool,
 }
 impl Default for OAuth2 { fn default() -> Self { Self {
     grant: Grant::default(), token_name: String::new(), auth_url: String::new(), token_url: String::new(), refresh_url: String::new(),
@@ -70,6 +76,7 @@ impl Default for OAuth2 { fn default() -> Self { Self {
     state: String::new(), redirect_uri: "http://127.0.0.1:8765/callback".into(), client_auth_in_body: false, pkce_plain: false, code_verifier: String::new(),
     header_prefix: "Bearer".into(), placement: Placement::Header, use_id_token: false, auto_refresh: true,
     auth_params: vec![], token_params: vec![], refresh_params: vec![], resources: vec![], audiences: vec![], token: OAuth2Token::default(),
+    param_places: IndexMap::new(), credentials_id: String::new(), auto_fetch: true,
 } } }
 
 /// `Params` variants hold string fields keyed by parameter name;
@@ -117,6 +124,34 @@ pub struct RequestSettings {
 #[serde(default)]
 pub struct Scripts { pub pre_request: String, pub post_response: String }
 
+/// Stores a value from the response in a variable, without a script.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capture { pub enabled: bool, /** variable to set */ pub name: String, /** see `engine::declare::value`: `res.status`, `res.headers.<name>`, `res.body.<path>`, `$.json.path`, `//xpath`, `res.time`, `res.size` */ pub expr: String, pub scope: CaptureScope }
+impl Default for Capture { fn default() -> Self { Self { enabled: true, name: String::new(), expr: String::new(), scope: CaptureScope::default() } } }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureScope { #[default] Local, Environment, Collection, Globals }
+
+/// A test without a script. `expr` uses the same syntax as `Capture`; `op` is one of `ASSERT_OPS`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Assertion { pub enabled: bool, pub expr: String, pub op: String, pub value: String }
+impl Default for Assertion { fn default() -> Self { Self { enabled: true, expr: "res.status".into(), op: "eq".into(), value: String::new() } } }
+pub const ASSERT_OPS: [&str; 28] = ["eq", "neq", "gt", "gte", "lt", "lte", "in", "notIn", "contains", "notContains", "length", "matches", "notMatches", "startsWith", "endsWith", "between",
+    "isEmpty", "isNotEmpty", "isNull", "isUndefined", "isDefined", "isTruthy", "isFalsy", "isJson", "isNumber", "isString", "isBoolean", "isArray"];
+
+/// Condition for serving an example from the mock server.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MockRule { /** header, query, body (JSON path), path */ pub target: String, pub key: String, /** equals, not_equals, contains, matches, exists */ pub op: String, pub value: String }
+
+/// Link between a collection and the OpenAPI document it follows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecLink { /** URL or file path */ pub source: String, /** 0 = only on request */ pub poll_minutes: u32, pub preserve_values: bool, /** sha256 of the last applied document */ pub applied_hash: String }
+impl Default for SpecLink { fn default() -> Self { Self { source: String::new(), poll_minutes: 0, preserve_values: true, applied_hash: String::new() } } }
+
 /// What kind of request; HTTP/GraphQL-over-HTTP use the common fields of `Request`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
@@ -147,20 +182,22 @@ pub struct Request {
     pub scripts: Scripts, pub settings: RequestSettings, pub docs: String, pub examples: Vec<Example>,
     /// Protocol-specific options, dotted keys (e.g. `reconnect.attempts`, `mqtt.will.topic`, `grpc.server_name`). See docs/PROTOCOL_OPTIONS.md.
     pub options: IndexMap<String, String>,
+    pub tags: Vec<String>, pub variables: Vec<Variable>, pub captures: Vec<Capture>, pub asserts: Vec<Assertion>,
 }
 impl Default for Request { fn default() -> Self { Self {
     id: new_id(), name: "Untitled Request".into(), protocol: Protocol::Http, method: "GET".into(), url: String::new(), params: vec![], path_vars: vec![],
     headers: vec![], body: Body::None, auth: Auth::Inherit, scripts: Scripts::default(), settings: RequestSettings::default(), docs: String::new(), examples: vec![], options: IndexMap::new(),
+    tags: vec![], variables: vec![], captures: vec![], asserts: vec![],
 } } }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Example { pub id: Id, pub name: String, pub method: String, pub url: String, pub request_body: String, pub status: u16, pub reason: String, pub headers: Vec<KeyValue>, pub body: String }
+pub struct Example { pub id: Id, pub name: String, pub method: String, pub url: String, pub request_body: String, pub status: u16, pub reason: String, pub headers: Vec<KeyValue>, pub body: String, pub description: String, /** empty = always eligible */ pub rules: Vec<MockRule>, /** any rule is enough; otherwise all must match */ pub rules_any: bool }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Folder { pub id: Id, pub name: String, pub docs: String, pub auth: Auth, pub scripts: Scripts, pub settings: RequestSettings, pub items: Vec<Item> }
-impl Default for Folder { fn default() -> Self { Self { id: new_id(), name: "New Folder".into(), docs: String::new(), auth: Auth::Inherit, scripts: Scripts::default(), settings: Default::default(), items: vec![] } } }
+pub struct Folder { pub id: Id, pub name: String, pub docs: String, pub auth: Auth, pub scripts: Scripts, pub settings: RequestSettings, pub headers: Vec<KeyValue>, pub variables: Vec<Variable>, pub captures: Vec<Capture>, pub tags: Vec<String>, pub items: Vec<Item> }
+impl Default for Folder { fn default() -> Self { Self { id: new_id(), name: "New Folder".into(), docs: String::new(), auth: Auth::Inherit, scripts: Scripts::default(), settings: Default::default(), headers: vec![], variables: vec![], captures: vec![], tags: vec![], items: vec![] } } }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -172,12 +209,41 @@ impl Item {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Collection { pub id: Id, pub name: String, pub docs: String, pub auth: Auth, pub scripts: Scripts, pub settings: RequestSettings, pub variables: Vec<Variable>, pub items: Vec<Item> }
-impl Default for Collection { fn default() -> Self { Self { id: new_id(), name: "New Collection".into(), docs: String::new(), auth: Auth::None, scripts: Scripts::default(), settings: Default::default(), variables: vec![], items: vec![] } } }
+pub struct Collection { pub id: Id, pub name: String, pub docs: String, pub auth: Auth, pub scripts: Scripts, pub settings: RequestSettings, pub variables: Vec<Variable>, pub headers: Vec<KeyValue>, pub captures: Vec<Capture>, pub tags: Vec<String>,
+    /// Environments that belong to this collection; they override the active workspace environment.
+    pub environments: Vec<Environment>,
+    /// Tried before the app-wide certificates.
+    pub client_certs: Vec<ClientCert>,
+    /// `None` = app-wide proxy settings.
+    pub proxy: Option<ProxySettings>, pub spec: Option<SpecLink>,
+    pub items: Vec<Item> }
+impl Default for Collection { fn default() -> Self { Self { id: new_id(), name: "New Collection".into(), docs: String::new(), auth: Auth::None, scripts: Scripts::default(), settings: Default::default(), variables: vec![], headers: vec![], captures: vec![], tags: vec![], environments: vec![], client_certs: vec![], proxy: None, spec: None, items: vec![] } } }
 
 /// A request plus everything inherited from its ancestors.
 #[derive(Clone, Debug, Default)]
-pub struct Located { pub request: Request, pub auth: Auth, pub settings: RequestSettings, /** outermost first */ pub scripts: Vec<Scripts>, /** collection/folder names */ pub path: Vec<String> }
+pub struct Located { pub request: Request, pub auth: Auth, pub settings: RequestSettings, /** outermost first */ pub scripts: Vec<Scripts>, /** collection/folder names */ pub path: Vec<String>,
+    /// Inherited headers, outermost first; the request's own headers are not included. Apply with `merged_headers`.
+    pub headers: Vec<KeyValue>,
+    /// Folder variables, outermost first, so later rows win.
+    pub folder_vars: Vec<Variable>,
+    /// Own and inherited captures, outermost first.
+    pub captures: Vec<Capture>,
+    /// Own and inherited tags.
+    pub tags: Vec<String>, pub client_certs: Vec<ClientCert>, pub proxy: Option<ProxySettings> }
+impl Located {
+    /// Inherited headers plus the request's own. A closer header replaces an outer one of the same name
+    /// (any case); a disabled own row also removes the inherited header.
+    pub fn merged_headers(&self) -> Vec<KeyValue> {
+        let own = &self.request.headers;
+        let mut out: Vec<KeyValue> = vec![];
+        for h in self.headers.iter().filter(|h| h.enabled && !h.key.is_empty() && !own.iter().any(|o| o.key.eq_ignore_ascii_case(&h.key))) {
+            out.retain(|x| !x.key.eq_ignore_ascii_case(&h.key));
+            out.push(h.clone());
+        }
+        out.extend(own.iter().cloned());
+        out
+    }
+}
 
 impl Collection {
     pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&[&'a str], &'a Item)) {
@@ -200,17 +266,21 @@ impl Collection {
         }
         go(&mut self.items, id)
     }
-    /// Resolves inheritance of auth, settings and scripts for a request.
+    /// Resolves everything a request inherits from its folders and the collection.
     pub fn locate(&self, request_id: &str) -> Option<Located> {
+        fn add_tags(to: &mut Vec<String>, from: &[String]) { for t in from { if !to.contains(t) { to.push(t.clone()); } } }
         fn go(items: &[Item], id: &str, acc: &Located) -> Option<Located> {
             for i in items { match i {
                 Item::Request(r) if r.id == id => {
                     let mut a = acc.clone(); a.request = (**r).clone(); a.scripts.push(r.scripts.clone());
+                    a.captures.extend(r.captures.iter().cloned()); add_tags(&mut a.tags, &r.tags);
                     if r.auth != Auth::Inherit { a.auth = r.auth.clone(); }
                     a.settings = r.settings.over(&a.settings); return Some(a);
                 }
                 Item::Folder(f) => {
                     let mut a = acc.clone(); a.scripts.push(f.scripts.clone()); a.path.push(f.name.clone());
+                    a.headers.extend(f.headers.iter().cloned()); a.folder_vars.extend(f.variables.iter().cloned());
+                    a.captures.extend(f.captures.iter().cloned()); add_tags(&mut a.tags, &f.tags);
                     if f.auth != Auth::Inherit { a.auth = f.auth.clone(); }
                     a.settings = f.settings.over(&a.settings);
                     if let Some(x) = go(&f.items, id, &a) { return Some(x); }
@@ -218,7 +288,8 @@ impl Collection {
                 _ => {}
             } } None
         }
-        go(&self.items, request_id, &Located { auth: if self.auth == Auth::Inherit { Auth::None } else { self.auth.clone() }, settings: self.settings.clone(), scripts: vec![self.scripts.clone()], path: vec![self.name.clone()], ..Default::default() })
+        go(&self.items, request_id, &Located { auth: if self.auth == Auth::Inherit { Auth::None } else { self.auth.clone() }, settings: self.settings.clone(), scripts: vec![self.scripts.clone()], path: vec![self.name.clone()],
+            headers: self.headers.clone(), captures: self.captures.clone(), tags: self.tags.clone(), client_certs: self.client_certs.clone(), proxy: self.proxy.clone(), ..Default::default() })
     }
 }
 impl RequestSettings {
@@ -237,8 +308,22 @@ impl RequestSettings {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Environment { pub id: Id, pub name: String, pub variables: Vec<Variable> }
-impl Default for Environment { fn default() -> Self { Self { id: new_id(), name: "New Environment".into(), variables: vec![] } } }
+pub struct Environment { pub id: Id, pub name: String, pub variables: Vec<Variable>, /** `#rrggbb`, empty = none */ pub color: String, /** id of an environment in the same list whose variables are inherited */ pub extends: Option<Id> }
+impl Default for Environment { fn default() -> Self { Self { id: new_id(), name: "New Environment".into(), variables: vec![], color: String::new(), extends: None } } }
+/// Variables of an environment including the ones it extends; its own rows win. Cycles and missing parents end the chain.
+pub fn effective_variables(all: &[Environment], id: &str) -> Vec<Variable> {
+    let (mut chain, mut next) = (vec![], Some(id));
+    while let Some(e) = next.and_then(|n| all.iter().find(|e| e.id == n)) {
+        if chain.iter().any(|c: &&Environment| c.id == e.id) { break; }
+        chain.push(e); next = e.extends.as_deref();
+    }
+    let mut out: Vec<Variable> = vec![];
+    for v in chain.iter().rev().flat_map(|e| &e.variables) {
+        if v.enabled && !v.key.is_empty() { out.retain(|x| x.key != v.key); }
+        out.push(v.clone());
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -311,12 +396,28 @@ pub struct AppSettings {
     pub confirm_close_unsaved: bool, pub cookie_script_domains: Vec<String>, pub custom_methods: Vec<String>, pub script_timeout_ms: u64,
     /// provider name -> base URL; API keys live in the vault as `ai:<provider>`.
     pub ai_endpoints: IndexMap<String, String>, pub ai_provider: String, pub ai_model: String,
+    /// Action name -> shortcut such as `Cmd+Shift+K`; an empty value disables it. Missing = default.
+    pub keybindings: IndexMap<String, String>,
+    pub auto_save: bool, pub auto_save_ms: u64,
+    /// Off by default: Packet makes no background requests unless asked to.
+    pub check_updates: bool,
+    /// Also resolve `{{process.env.X}}` from the operating system, not only from `.env` files.
+    pub use_os_env: bool,
+    /// Workspace folders outside the app directory, kept in the switcher.
+    pub workspace_dirs: Vec<String>,
+    /// External secret managers; their credentials live in the vault as `sm:<name>`.
+    pub secret_managers: Vec<SecretManager>,
 }
+/// `provider`: hashicorp, aws, azure, gcp, 1password. `config` holds non-secret fields only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretManager { pub name: String, pub provider: String, pub config: IndexMap<String, String> }
 impl Default for AppSettings { fn default() -> Self { Self {
     request: RequestSettings { version: Some(HttpVersion::Auto), verify_tls: Some(true), follow_redirects: Some(true), max_redirects: Some(10), keep_method_on_redirect: Some(false), keep_auth_on_redirect: Some(false), strip_referer_on_redirect: Some(false), encode_url: Some(true), disable_cookies: Some(false), timeout_ms: Some(0), max_response_bytes: Some(50 << 20), ..Default::default() },
     send_no_cache: true, send_request_id: true, save_history: true, save_history_responses: false, ca_enabled: false, ca_file: String::new(), client_certs: vec![], proxy: Default::default(), working_dir: String::new(), read_outside_working_dir: false,
     theme: "system".into(), zoom: 1.0, editor_font_size: 13.0, indent: 4, indent_tabs: false, wrap_lines: true, two_pane: false, variable_autocomplete: true, confirm_close_unsaved: true,
     cookie_script_domains: vec![], custom_methods: vec![], script_timeout_ms: 30_000, ai_endpoints: IndexMap::new(), ai_provider: "anthropic".into(), ai_model: "claude-opus-5-6".into(),
+    keybindings: IndexMap::new(), auto_save: false, auto_save_ms: 1000, check_updates: false, use_os_env: false, workspace_dirs: vec![], secret_managers: vec![],
 } } }
 
 /// Events from every long-lived connection (WebSocket, Socket.IO, MQTT, Kafka, SSE, gRPC streams, MCP, AI).

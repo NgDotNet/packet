@@ -5,6 +5,10 @@ mod demo;
 mod menu;
 mod state;
 #[cfg(test)]
+mod shell_tests;
+#[cfg(test)]
+mod review2_tests;
+#[cfg(test)]
 mod tests;
 mod theme;
 mod views;
@@ -21,29 +25,36 @@ struct App {
     saved_at: Instant,
     quitting: bool,
     #[cfg(target_os = "macos")]
-    _menu: Option<muda::Menu>,
+    _menu: Option<menu::Installed>,
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.state.drain();
         self.state.apply_theme(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self._menu { menu.sync(&mut self.state); }
         if self.shot.is_none() && self.saved_at.elapsed() > Duration::from_secs(3) {
             self.saved_at = Instant::now();
             self.state.save_ui_state();
         }
         // Request drafts are restored on the next start; other unsaved editors are not.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.shot.is_none()
-            && self.state.tabs.iter().any(|t| t.dirty() && !matches!(t.kind, state::TabKind::Request(_)))
+            && !self.state.unsaved_editors().is_empty()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let flag = egui::Id::unique("quit-anyway");
             if ctx.data_mut(|d| d.remove_temp::<bool>(flag)).is_none() {
-                self.state.confirm = Some(widgets::confirm::Confirm::new("Quit without saving?", "Collection or environment editors have unsaved changes.", "Quit", move |app| {
+                self.state.confirm = Some(widgets::confirm::Confirm::new("Quit without saving?", "Some editors have unsaved changes that will not be kept.", "Quit", move |app| {
                     let ctx = app.bg.ctx.clone();
                     ctx.data_mut(|d| d.insert_temp(flag, true));
                     for t in &mut app.tabs {
-                        match &mut t.kind { state::TabKind::Env(e) => e.draft = e.saved.clone(), state::TabKind::Container(c) => c.draft = c.saved.clone(), _ => {} }
+                        match &mut t.kind {
+                            state::TabKind::Env(e) => e.draft = e.saved.clone(),
+                            state::TabKind::Container(c) => c.draft = c.saved.clone(),
+                            state::TabKind::Request(r) if app.files.read_only || app.files.old_layout => match &r.saved { Some(s) => r.draft = s.clone(), None => r.draft = packet_core::Request { id: r.draft.id.clone(), name: r.draft.name.clone(), protocol: r.draft.protocol.clone(), method: r.draft.method.clone(), ..Default::default() } },
+                            _ => {}
+                        }
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }).danger());
@@ -59,6 +70,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.quitting = true;
         if self.shot.is_none() { self.state.save_ui_state(); }
+        self.state.shutdown();
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] { visuals.panel_fill.to_normalized_gamma_f32() }
@@ -84,9 +96,11 @@ fn args() -> Args {
 fn open_default() -> anyhow::Result<(Store, Workspace)> {
     let dir = Store::app_dir();
     let name = std::fs::read_to_string(dir.join("last_workspace")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into());
-    let (store, mut ws) = Store::open(dir.join("workspaces").join(&name))?;
-    if ws.name.is_empty() { ws.name = name; }
-    Ok((store, ws))
+    // The name is a whole path for a folder outside the app directory.
+    let (mut path, fallback) = (dir.join("workspaces").join(&name), dir.join("workspaces").join("default"));
+    if std::path::Path::new(&name).is_absolute() && !path.is_dir() { path = fallback; }
+    // An old workspace is only read here; the window asks before converting it.
+    state::workspace::load(&path)
 }
 
 fn main() -> anyhow::Result<()> {

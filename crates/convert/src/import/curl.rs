@@ -227,6 +227,9 @@ pub fn parse(text: &str) -> Result<(Vec<Request>, Vec<String>)> {
     let cmds = if is_cmd(text) { tokenize_cmd(text) } else { tokenize_sh(text)? };
     let mut out = vec![];
     let mut warnings = vec![];
+    if cmds.len() > 1_000 {
+        bail!("more than 1000 commands");
+    }
     for args in cmds {
         let mut it = args.into_iter().peekable();
         let prog = it.peek().cloned().unwrap_or_default();
@@ -418,7 +421,12 @@ fn finish(b: Build, out: &mut Vec<Request>, w: &mut Vec<String>) {
         }
         return;
     }
-    for url in &b.urls {
+    // every URL gets its own copy of the headers and data
+    const MAX_URLS: usize = 50;
+    if b.urls.len() > MAX_URLS {
+        w.push(format!("only the first {MAX_URLS} URLs of a command were imported"));
+    }
+    for url in b.urls.iter().take(MAX_URLS) {
         let url = if url.contains("://") || url.starts_with("{{") { url.clone() } else { format!("http://{url}") };
         let (mut base, mut params) = split_url(&url);
         let mut r = Request { headers: b.headers.clone(), settings: b.settings.clone(), ..Default::default() };

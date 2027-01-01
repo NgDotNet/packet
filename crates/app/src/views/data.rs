@@ -63,7 +63,10 @@ pub fn load_into(app: &mut AppState) {
 pub fn save_sources(app: &mut AppState) {
     app.engine.datasets = Arc::new(app.data.sources.clone());
     let r = serde_json::to_vec_pretty(&app.data.sources).map_err(anyhow::Error::from).and_then(|b| write_atomic(&app.store.root.join("datasets.json"), &b));
-    if let Err(e) = r { app.toasts.error(format!("Data sources not saved: {e}")); }
+    match r {
+        Ok(()) => app.monitors_saved_here(),
+        Err(e) => app.toasts.error(format!("Data sources not saved: {e}")),
+    }
 }
 
 fn save_sql(app: &mut AppState) {

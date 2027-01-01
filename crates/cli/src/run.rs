@@ -1,7 +1,7 @@
 //! `run` and `perf`.
 use crate::load::{self, Vars};
 use anyhow::{Context, Result};
-use packet_core::{store::Store, vars::{Map, Scopes}, *};
+use packet_core::{vars::{Map, Scopes}, *};
 use packet_engine::{perf, runner};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -67,6 +67,18 @@ pub struct RunArgs {
     /// Write variables changed by scripts back to the workspace
     #[arg(long)]
     persist: bool,
+    /// Run requests carrying any of these tags
+    #[arg(long, value_delimiter = ',')]
+    tags: Vec<String>,
+    /// Leave out requests carrying any of these tags
+    #[arg(long, value_delimiter = ',')]
+    exclude_tags: Vec<String>,
+    /// Answer for {{?Label}}; repeatable
+    #[arg(long = "prompt", value_name = "LABEL=VALUE")]
+    prompts: Vec<String>,
+    /// Put headers and bodies into the JSON and HTML reports (known secrets are masked)
+    #[arg(long)]
+    report_details: bool,
 }
 
 /// Applies only what the run changed, so command-line overrides are never saved.
@@ -85,19 +97,18 @@ fn changed(stored: &mut Vec<Variable>, before: &Map, after: &Map) -> bool {
     any
 }
 
-fn persist_to(workspace: Option<&str>, env_id: Option<Id>, collection_id: &str, before: &Scopes, after: &Scopes) -> Result<()> {
-    let (store, mut ws) = load::workspace(workspace)?;
+fn persist_to(workspace: Option<&str>, env_id: Option<Id>, collection_env: Option<Id>, collection_id: &str, before: &Scopes, after: &Scopes) -> Result<()> {
+    let (store, mut ws) = load::workspace_for_write(workspace)?;
     anyhow::ensure!(store.root.is_dir(), "--persist needs an existing workspace");
     if changed(&mut ws.globals, &before.globals, &after.globals) { store.save_misc(&ws)?; }
-    if before.environment != after.environment {
-        let env = env_id.and_then(|id| ws.environments.iter_mut().find(|e| e.id == id));
-        match env {
-            Some(e) => if changed(&mut e.variables, &before.environment, &after.environment) { store.save_environment(e)?; },
-            None => eprintln!("warning: no workspace environment was selected; environment changes were not saved"),
-        }
-    }
+    ws.active_env = env_id;
+    if let Some(e) = collection_env { ws.collection_envs.insert(collection_id.to_owned(), e); }
+    let written = packet_engine::write_environment(&mut ws, Some(collection_id), &before.environment, &after.environment);
+    if let Some(e) = written.workspace.and_then(|id| ws.environments.iter().find(|e| e.id == id)) { store.save_environment(e)?; }
+    else if written.collection.is_none() && before.environment != after.environment { eprintln!("warning: no workspace environment was selected; environment changes were not saved"); }
     if let Some(c) = ws.collections.iter_mut().find(|c| c.id == collection_id) {
-        if changed(&mut c.variables, &before.collection, &after.collection) { store.save_collection(c)?; }
+        let variables = changed(&mut c.variables, &before.collection, &after.collection);
+        if variables || written.collection.is_some() { store.save_collection(c)?; }
     }
     Ok(())
 }
@@ -113,10 +124,12 @@ fn item_ids(c: &Collection, keys: &[String]) -> Result<Vec<Id>> {
 
 pub async fn run(workspace: Option<&str>, a: RunArgs) -> Result<i32> {
     for r in &a.reporters { anyhow::ensure!(["cli", "json", "junit", "html", "csv"].contains(&r.as_str()), "unknown reporter '{r}'"); }
+    if a.persist { load::ask_to_convert(&load::workspace_dir(workspace))?; }
     let (store, mut ws) = load::workspace(workspace)?;
     let collection = load::collection(&a.collection, &ws)?;
     a.vars.apply(&mut ws)?;
-    let mut settings = Store::load_settings();
+    a.vars.for_collection(&mut ws, &collection, &a.collection)?;
+    let mut settings = a.vars.settings();
     if let Some(t) = a.timeout_request { settings.request.timeout_ms = Some(t); }
     if let Some(t) = a.timeout_script { settings.script_timeout_ms = t; }
     if a.ignore_redirects { settings.request.follow_redirects = Some(false); }
@@ -126,9 +139,11 @@ pub async fn run(workspace: Option<&str>, a: RunArgs) -> Result<i32> {
     let before = packet_engine::scopes_for(&ws, Some(&collection));
     let collection_id = collection.id.clone();
     let env_id = ws.active_env.clone();
+    let collection_env = ws.collection_envs.get(&collection_id).cloned();
     let options = runner::Options {
         iterations: a.iteration_count, delay_ms: a.delay_request, data_file: a.iteration_data, requests: item_ids(&collection, &a.items)?,
-        stop_on_failure: a.bail, save_responses: false, persist_variables: a.persist, ..Default::default()
+        stop_on_failure: a.bail, save_responses: false, persist_variables: a.persist,
+        tags_include: a.tags, tags_exclude: a.exclude_tags, prompts: load::prompts(&a.prompts)?, report_details: a.report_details, ..Default::default()
     };
     let cli = !a.silent && a.reporters.iter().any(|r| r == "cli");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -153,15 +168,20 @@ pub async fn run(workspace: Option<&str>, a: RunArgs) -> Result<i32> {
         }
         last
     });
-    let report = runner::run(engine, Arc::new(ws), collection, options, tx, interrupt()).await?;
+    let report = runner::run(engine, Arc::new(ws), collection, options, tx, interrupt()).await.map_err(|e| {
+        let hint = if e.to_string().starts_with("no value for prompt") { " (pass --prompt \"Label=value\")" } else { "" };
+        anyhow::anyhow!("{e:#}{hint}")
+    })?;
     let last = printer.await?;
     if let (true, Some(after)) = (a.persist, last) {
         let mut before = before;
         // An environment given as a file has no workspace entry to write to.
-        if load::workspace(workspace)?.1.environments.iter().all(|e| Some(&e.id) != env_id.as_ref()) { before.environment = after.environment.clone(); }
-        persist_to(workspace, env_id, &collection_id, &before, &after)?;
+        let from_file = env_id.is_some() && load::workspace(workspace)?.1.environments.iter().all(|e| Some(&e.id) != env_id.as_ref());
+        if from_file && collection_env.is_none() { before.environment = after.environment.clone(); }
+        persist_to(workspace, env_id, collection_env, &collection_id, &before, &after)?;
     }
     if cli {
+        if let Some(by) = &report.stopped_by { println!("\nThe run was stopped by a script in {by}."); }
         println!("\n{}: {} requests ({} failed), {} tests passed, {} failed, {} skipped, {:.0} ms", report.collection, report.requests, report.failed_requests, report.passed, report.failed, report.skipped, report.duration_ms);
     }
     for format in a.reporters.iter().filter(|r| *r != "cli") {
@@ -244,7 +264,8 @@ pub async fn perf(workspace: Option<&str>, a: PerfArgs) -> Result<i32> {
     let (store, mut ws) = load::workspace(workspace)?;
     let collection = load::collection(&a.collection, &ws)?;
     a.vars.apply(&mut ws)?;
-    let engine = load::engine_for(Store::load_settings(), &ws, &store)?;
+    a.vars.for_collection(&mut ws, &collection, &a.collection)?;
+    let engine = load::engine_for(a.vars.settings(), &ws, &store)?;
     let options = perf::Options {
         profile, users: a.peak_vu, base_users: a.base_vu.unwrap_or_else(|| (f64::from(a.peak_vu) * base_share).round().max(1.0) as u32),
         duration_s: seconds(&a.duration)?, data_file: a.data_file, requests: item_ids(&collection, &a.items)?, thresholds: vec![], distribution, pause: None,

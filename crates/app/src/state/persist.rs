@@ -66,6 +66,7 @@ impl AppState {
     }
 
     pub fn save_ui_state(&self) {
+        if self.files.read_only { return; }
         let Ok(bytes) = serde_json::to_vec(&self.snapshot()) else { return };
         let path = self.ui_path();
         if std::fs::read(&path).is_ok_and(|old| old == bytes) { return; }

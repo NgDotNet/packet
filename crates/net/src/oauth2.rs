@@ -19,13 +19,13 @@ pub async fn acquire(c: &crate::http::Client, cfg: &OAuth2, open_url: impl Fn(&s
                 push(&mut body, "scope", &cfg.scope);
                 extend(&mut body, "resource", &cfg.resources);
                 extend(&mut body, "audience", &cfg.audiences);
-                request_token(c, cfg, &cfg.token_url, body, &cfg.token_params).await
+                request_token(c, cfg, &cfg.token_url, body, ("token", &cfg.token_params)).await
             }
             Grant::Password => {
                 let mut body = vec![pair("grant_type", "password"), pair("username", &cfg.username), pair("password", &cfg.password)];
                 push(&mut body, "scope", &cfg.scope);
                 extend(&mut body, "audience", &cfg.audiences);
-                request_token(c, cfg, &cfg.token_url, body, &cfg.token_params).await
+                request_token(c, cfg, &cfg.token_url, body, ("token", &cfg.token_params)).await
             }
             Grant::AuthorizationCode | Grant::AuthorizationCodePkce | Grant::Implicit => browser(c, cfg, &open_url).await,
         }
@@ -43,7 +43,7 @@ pub async fn refresh(c: &crate::http::Client, cfg: &OAuth2) -> anyhow::Result<OA
     let url = if cfg.refresh_url.is_empty() { &cfg.token_url } else { &cfg.refresh_url };
     let mut body = vec![pair("grant_type", "refresh_token"), pair("refresh_token", &old.refresh_token)];
     push(&mut body, "scope", &cfg.scope);
-    let mut t = request_token(c, cfg, url, body, &cfg.refresh_params).await?;
+    let mut t = request_token(c, cfg, url, body, ("refresh", &cfg.refresh_params)).await?;
     if t.refresh_token.is_empty() { t.refresh_token = old.refresh_token.clone(); }
     if t.scope.is_empty() { t.scope = old.scope.clone(); }
     Ok(t)
@@ -55,7 +55,8 @@ fn pair(k: &str, v: &str) -> KeyValue { KeyValue::new(k, v) }
 fn push(to: &mut Vec<KeyValue>, k: &str, v: &str) { if !v.is_empty() { to.push(pair(k, v)); } }
 fn extend(to: &mut Vec<KeyValue>, k: &str, values: &[String]) { values.iter().for_each(|v| push(to, k, v)); }
 
-async fn request_token(c: &crate::http::Client, cfg: &OAuth2, url: &str, mut body: Vec<KeyValue>, extra: &[KeyValue]) -> anyhow::Result<OAuth2Token> {
+/// `extra` is (`token` or `refresh`, the configured parameters); `param_places` moves one out of the body.
+async fn request_token(c: &crate::http::Client, cfg: &OAuth2, url: &str, mut body: Vec<KeyValue>, extra: (&str, &[KeyValue])) -> anyhow::Result<OAuth2Token> {
     ensure!(!url.trim().is_empty(), "access token URL is empty");
     let mut auth = Auth::None;
     if cfg.client_auth_in_body || cfg.client_secret.is_empty() {
@@ -64,11 +65,22 @@ async fn request_token(c: &crate::http::Client, cfg: &OAuth2, url: &str, mut bod
     } else {
         auth = Auth::Basic { username: cfg.client_id.clone(), password: cfg.client_secret.clone() };
     }
-    body.extend(extra.iter().filter(|p| p.enabled && !p.key.is_empty()).cloned());
-    let req = Request {
-        method: "POST".into(), url: url.trim().into(), body: Body::UrlEncoded { fields: body },
-        headers: vec![pair("Accept", "application/json")], ..Default::default()
-    };
+    let mut headers = vec![pair("Accept", "application/json")];
+    let mut query = vec![];
+    let (kind, params) = extra;
+    for p in params.iter().filter(|p| p.enabled && !p.key.is_empty()) {
+        match cfg.param_places.get(&format!("{kind}:{}", p.key)).copied().unwrap_or(Placement::Body) {
+            Placement::Header => headers.push(p.clone()),
+            Placement::Query => query.push(p),
+            Placement::Body => body.push(p.clone()),
+        }
+    }
+    let mut url = url.trim().to_owned();
+    if !query.is_empty() {
+        let encoded = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(query.iter().map(|p| (&p.key, &p.value))).finish();
+        url = format!("{url}{}{encoded}", if url.contains('?') { '&' } else { '?' });
+    }
+    let req = Request { method: "POST".into(), url, body: Body::UrlEncoded { fields: body }, headers, ..Default::default() };
     let rs = RequestSettings { disable_cookies: Some(true), follow_redirects: Some(false), ..Default::default() };
     let res = c.send(&req, &auth, &rs, CancellationToken::new()).await.context("token request failed")?;
     parse_token(cfg, res.status, &res.text())
@@ -158,7 +170,7 @@ async fn browser(c: &crate::http::Client, cfg: &OAuth2, open_url: &(impl Fn(&str
     if cfg.grant == Grant::AuthorizationCodePkce { body.push(pair("code_verifier", &verifier)); }
     extend(&mut body, "resource", &cfg.resources);
     extend(&mut body, "audience", &cfg.audiences);
-    request_token(c, cfg, &cfg.token_url, body, &cfg.token_params).await
+    request_token(c, cfg, &cfg.token_url, body, ("token", &cfg.token_params)).await
 }
 
 fn random_token<const N: usize>() -> String { URL_SAFE_NO_PAD.encode(rand::random::<[u8; N]>()) }

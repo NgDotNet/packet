@@ -10,21 +10,25 @@ struct Popup { open: bool, selected: usize, dismissed_at: Option<usize> }
 enum Cmd { None, Up, Down, Accept, Close }
 
 /// Call before adding the TextEdit so list navigation wins over cursor movement.
-pub struct Completer { id: Id, cmd: Cmd }
+pub struct Completer { id: Id, cmd: Cmd, /** offer the `pm.` script API */ pub script: bool }
 
 impl Completer {
     pub fn begin(ui: &mut Ui, id: Id) -> Self {
         let st: Popup = ui.data(|d| d.get_temp(id.with("ac"))).unwrap_or_default();
         let mut cmd = Cmd::None;
+        // egui drops focus on Escape before widgets run; dismissing the list must keep the caret.
+        if st.open && ui.memory(|m| m.had_focus_last_frame(id)) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            cmd = Cmd::Close;
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         if st.open && ui.memory(|m| m.has_focus(id)) {
             ui.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) { cmd = Cmd::Down }
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) { cmd = Cmd::Up }
                 if i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Tab) { cmd = Cmd::Accept }
-                if i.consume_key(Modifiers::NONE, Key::Escape) { cmd = Cmd::Close }
             });
         }
-        Self { id, cmd }
+        Self { id, cmd, script: false }
     }
 
     /// Returns true when a completion changed the text.
@@ -42,6 +46,7 @@ impl Completer {
         let mut items: Vec<(String, String)> = vec![];
         let mut replace = 0..0;
         let mut braces = false;
+        let mut api = false;
         if let (true, Some(c)) = (active, ctx_cursor) {
             let at = text.char_indices().nth(c).map_or(text.len(), |x| x.0);
             let before = &text[..at];
@@ -54,7 +59,16 @@ impl Completer {
                     braces = true;
                 }
             }
-            if !braces && !words.is_empty() && !text.is_empty() {
+            if !braces && self.script {
+                let from = script_token(before);
+                let token = &before[from..];
+                if token.starts_with("pm.") {
+                    items = packet_script::api().iter().filter(|i| i.name.starts_with(token) && i.name != token).take(40).map(|i| (i.name.to_string(), i.signature.to_string())).collect();
+                    replace = from..at;
+                    api = true;
+                }
+            }
+            if !braces && !self.script && !words.is_empty() && !text.is_empty() {
                 let q = text.to_lowercase();
                 items = words.iter().filter(|w| w.to_lowercase().contains(&q) && !w.eq_ignore_ascii_case(text)).take(12).map(|w| (w.to_string(), String::new())).collect();
                 replace = 0..text.len();
@@ -77,13 +91,14 @@ impl Completer {
             let at = out.cursor_range.map(|r| out.galley.pos_from_cursor(r.primary)).map_or(resp.rect.left_bottom(), |r| out.galley_pos + r.left_bottom().to_vec2());
             let area = egui::Area::new(key.with("area")).order(egui::Order::Foreground).fixed_pos(at + vec2(0.0, 6.0)).constrain(true).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(4).show(ui, |ui| {
-                    ui.set_width(300.0);
+                    let w = if api { 420.0 } else { 300.0 };
+                    ui.set_width(w);
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                         for (i, (name, note)) in items.iter().enumerate() {
-                            let (rect, r) = ui.allocate_exact_size(vec2(300.0, 24.0), Sense::click());
+                            let (rect, r) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
                             if i == st.selected || r.hovered() { ui.painter().rect_filled(rect, theme::RADIUS_SMALL, p.hover); }
                             if i == st.selected && matches!(self.cmd, Cmd::Up | Cmd::Down) { ui.scroll_to_rect(rect, None); }
-                            super::paint_text(ui.painter(), rect.left_center() + vec2(8.0, 0.0), 200.0, name, theme::mono(12.0), p.text);
+                            super::paint_text(ui.painter(), rect.left_center() + vec2(8.0, 0.0), w - 100.0, name, theme::mono(12.0), p.text);
                             ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, note, theme::ui_font(11.0), p.faint);
                             if r.clicked() { accept = Some(i); }
                         }
@@ -96,6 +111,11 @@ impl Completer {
             let mut insert = name.clone();
             if braces && !text[replace.end..].starts_with("}}") { insert.push_str("}}"); }
             let mut caret = text[..replace.start].chars().count() + insert.chars().count();
+            let open = api && accept.and_then(|i| items.get(i)).is_some_and(|x| !x.1.is_empty()) && !text[replace.end..].starts_with('(');
+            if open {
+                insert.push_str("()");
+                if items.get(accept.unwrap_or(0)).is_some_and(|x| x.1 == "()") { caret += 2; } else { caret += 1; }
+            }
             text.replace_range(replace, &insert);
             if braces && !insert.ends_with("}}") { caret += 2; }
             let mut state = out.state.clone();
@@ -108,6 +128,11 @@ impl Completer {
         ui.data_mut(|d| { d.insert_temp(key, st); d.insert_temp(key.with("hover"), hovered); });
         changed
     }
+}
+
+/// Start of the dotted identifier that ends at the caret.
+fn script_token(before: &str) -> usize {
+    before.char_indices().rev().take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').last().map_or(before.len(), |x| x.0)
 }
 
 fn hover(ui: &mut Ui, out: &egui::text_edit::TextEditOutput, text: &str, vars: &VarCtx) {

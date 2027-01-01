@@ -86,6 +86,13 @@ impl State {
     pub fn start(&mut self, app: &mut AppState) {
         if self.live.as_ref().is_some_and(|l| l.running) { return; }
         let Some(c) = app.collection(&self.cfg.collection).cloned() else { return app.toasts.error("Choose a collection to test") };
+        let ids = kit::request_ids(&c, self.cfg.folder.as_deref());
+        let missing = kit::missing_prompts(&app.engine, &kit::workspace_for(app, &self.cfg.env), &c, &ids);
+        if !missing.is_empty() {
+            let text = kit::prompt_refusal("A load test", &missing);
+            self.live = Some(Live { generation: kit::generation(), name: c.name.clone(), error: Some(text.clone()), ..Default::default() });
+            return app.toasts.error(text);
+        }
         kit::save(app, CONFIG, &self.cfg);
         let generation = kit::generation();
         let cancel = CancellationToken::new();

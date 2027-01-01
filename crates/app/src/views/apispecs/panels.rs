@@ -52,6 +52,10 @@ pub fn generate(app: &mut AppState) {
             app.apispecs.drift_collection = ids.first().cloned();
             app.apispecs.drift = None;
             app.toasts.success(format!("Added collection {names}"));
+            if let (Some(id), Some(file)) = (ids.first(), app.apispecs.current.clone()) {
+                super::flush(app);
+                super::sync::offer_link(app, id.clone(), format!("specs/{file}"), app.apispecs.text.clone());
+            }
         }
     }
 }

@@ -33,6 +33,8 @@ impl Default for OpenApiOptions {
 pub(crate) const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 const SAMPLE_BUDGET: usize = 2_000;
 const SAMPLE_DEPTH: usize = 8;
+const MAX_COPIED: usize = 48 << 20;
+const MAX_PARAMS: usize = 500;
 
 /// A parsed spec with `$ref` resolution.
 pub(crate) struct Spec<'a> {
@@ -40,16 +42,41 @@ pub(crate) struct Spec<'a> {
     pub warnings: RefCell<Vec<String>>,
     budget: Cell<usize>,
     total: Cell<usize>,
+    /// Text copied out of the document: one example can be referred to any number of times.
+    bytes: Cell<usize>,
 }
 
 impl<'a> Spec<'a> {
     pub fn new(root: &'a Value) -> Self {
-        Self { root, warnings: Default::default(), budget: Cell::new(SAMPLE_BUDGET), total: Cell::new(400_000) }
+        Self { root, warnings: Default::default(), budget: Cell::new(SAMPLE_BUDGET), total: Cell::new(400_000), bytes: Cell::new(MAX_COPIED) }
     }
     pub fn warn(&self, m: String) {
         let mut w = self.warnings.borrow_mut();
         if w.len() < 500 && !w.contains(&m) {
             w.push(m);
+        }
+    }
+    /// Takes `bytes` from the copy budget.
+    fn charge(&self, bytes: usize) -> bool {
+        match self.bytes.get().checked_sub(bytes) {
+            Some(left) => {
+                self.bytes.set(left);
+                true
+            }
+            None => {
+                self.bytes.set(0);
+                self.warn("some values were left out (document expands too far)".into());
+                false
+            }
+        }
+    }
+    fn copy(&self, v: &Value) -> Value {
+        if self.charge(weight(v, self.bytes.get())) { v.clone() } else { Value::Null }
+    }
+    fn text(&self, v: &Value, key: &str) -> String {
+        match v.get(key) {
+            Some(x) if self.charge(weight(x, self.bytes.get())) => scalar(x),
+            _ => String::new(),
         }
     }
     /// Follows a `$ref` chain; returns `None` for external, dangling or cyclic references.
@@ -99,17 +126,17 @@ impl<'a> Spec<'a> {
         if ex {
             for k in ["example", "const", "default"] {
                 if let Some(v) = s.get(k) {
-                    return v.clone();
+                    return self.copy(v);
                 }
             }
             if let Some(v) = s.get("examples").and_then(Value::as_array).and_then(|a| a.first()) {
-                return v.clone();
+                return self.copy(v);
             }
         } else if let Some(v) = s.get("const") {
-            return v.clone();
+            return self.copy(v);
         }
         if let Some(v) = s.get("enum").and_then(Value::as_array).and_then(|a| a.first()) {
-            return v.clone();
+            return self.copy(v);
         }
         seen.push(s as *const Value);
         let out = self.build_inner(s, ex, depth, seen);
@@ -128,6 +155,9 @@ impl<'a> Spec<'a> {
                 }
             }
             for (k, p) in obj(s, "properties") {
+                if self.budget.get() == 0 {
+                    break;
+                }
                 merged.insert(k.clone(), self.build(p, ex, depth + 1, seen));
             }
             return if merged.is_empty() { last } else { Value::Object(merged) };
@@ -188,10 +218,10 @@ impl<'a> Spec<'a> {
     /// Explicit example of a parameter/media-type object, if any.
     fn example_of(&self, o: &'a Value) -> Option<Value> {
         if let Some(e) = o.get("example") {
-            return Some(e.clone());
+            return Some(self.copy(e));
         }
         let first = o.get("examples").and_then(Value::as_object)?.values().next()?;
-        self.deref(first)?.get("value").cloned()
+        self.deref(first)?.get("value").map(|v| self.copy(v))
     }
 }
 
@@ -210,7 +240,7 @@ struct Server {
 fn server_of(v: &Value) -> Server {
     let mut url = st(v, "url");
     let mut vars = vec![];
-    for (k, d) in obj(v, "variables") {
+    for (k, d) in obj(v, "variables").take(50) {
         url = url.replace(&format!("{{{k}}}"), &format!("{{{{{k}}}}}"));
         vars.push((k.clone(), st(d, "default")));
     }
@@ -267,7 +297,10 @@ fn scheme_auth(spec: &Spec, name: &str, scopes: &[String], v2: bool, vars: &mut 
                 c.auth_url = st(f, "authorizationUrl");
                 c.token_url = st(f, "tokenUrl");
                 c.refresh_url = st(f, "refreshUrl");
-                c.scope = if scopes.is_empty() { obj(f, "scopes").map(|x| x.0.clone()).collect::<Vec<_>>().join(" ") } else { scopes.join(" ") };
+                c.scope = if scopes.is_empty() { obj(f, "scopes").map(|x| x.0.clone()).take(200).collect::<Vec<_>>().join(" ") } else { scopes.join(" ") };
+                if !spec.charge(c.scope.len()) {
+                    c.scope.clear();
+                }
             }
             Auth::OAuth2 { config: Box::new(c) }
         }
@@ -316,7 +349,10 @@ pub fn import(name: &str, doc: &Value, opt: &OpenApiOptions) -> Result<Imported>
         let url = if host.is_empty() { base.to_owned() } else { format!("{scheme}://{host}{base}") };
         vec![Server { url, vars: vec![] }]
     } else {
-        arr(doc, "servers").iter().map(server_of).collect()
+        if arr(doc, "servers").len() > 50 {
+            spec.warn("only the first 50 servers were imported".into());
+        }
+        arr(doc, "servers").iter().take(50).map(server_of).collect()
     };
     let base = servers.first().map(|s| s.url.clone()).unwrap_or_default();
     add_var(&mut c.variables, "baseUrl", &base);
@@ -377,13 +413,12 @@ pub fn import(name: &str, doc: &Value, opt: &OpenApiOptions) -> Result<Imported>
         spec.warn("callbacks were not imported".into());
     }
     if opt.folders == FolderStrategy::Tags {
-        for t in arr(doc, "tags") {
-            for i in &mut c.items {
-                if let Item::Folder(f) = i
-                    && f.name == s(t, "name")
-                {
-                    f.docs = st(t, "description");
-                }
+        let described: IndexMap<&str, &Value> = arr(doc, "tags").iter().map(|t| (s(t, "name"), t)).collect();
+        for i in &mut c.items {
+            if let Item::Folder(f) = i
+                && let Some(t) = described.get(f.name.as_str())
+            {
+                f.docs = spec.text(t, "description");
             }
         }
     }
@@ -391,24 +426,45 @@ pub fn import(name: &str, doc: &Value, opt: &OpenApiOptions) -> Result<Imported>
     Ok(Imported::one(&format, c, spec.warnings.into_inner()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn operation<'a>(spec: &Spec<'a>, opt: &OpenApiOptions, path: &str, method: &str, item: &'a Value, op: &'a Value, v2: bool, webhook: bool) -> Request {
-    let templated: String = path
-        .split('/')
+/// A spec path as it appears in request URLs: `{id}` segments become `:id`.
+pub(crate) fn templated(path: &str) -> String {
+    path.split('/')
         .map(|seg| match seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             Some(n) if !n.contains('{') => format!(":{n}"),
             _ => seg.replace('{', "{{").replace('}', "}}"),
         })
         .collect::<Vec<_>>()
-        .join("/");
+        .join("/")
+}
+
+/// Records which operation a request came from, so that later syncs find it after renames and moves.
+fn mark(r: &mut Request, path: &str, op: &Value, webhook: bool) {
+    let prefix = if webhook { "webhook:" } else { "" };
+    r.options.insert("openapi.operation".into(), format!("{prefix}{} {path}", r.method));
+    let id = s(op, "operationId");
+    if !id.is_empty() {
+        r.options.insert("openapi.operationId".into(), id.to_owned());
+    }
+    let mut fields: Vec<String> = [("query", &r.params), ("path", &r.path_vars), ("header", &r.headers)].iter().flat_map(|(kind, rows)| rows.iter().map(move |x| format!("{kind}:{}", x.key))).collect();
+    match &r.body {
+        Body::UrlEncoded { fields: f } => fields.extend(f.iter().map(|x| format!("form:{}", x.key))),
+        Body::FormData { parts } => fields.extend(parts.iter().map(|x| format!("form:{}", x.key))),
+        _ => {}
+    }
+    r.options.insert("openapi.fields".into(), fields.join("\n"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn operation<'a>(spec: &Spec<'a>, opt: &OpenApiOptions, path: &str, method: &str, item: &'a Value, op: &'a Value, v2: bool, webhook: bool) -> Request {
+    let templated = templated(path);
     let url = if webhook { "{{webhookUrl}}".to_owned() } else { format!("{{{{baseUrl}}}}{templated}") };
-    let mut r = Request { method: method.to_ascii_uppercase(), url, docs: st(op, "description"), ..Default::default() };
+    let mut r = Request { method: method.to_ascii_uppercase(), url, docs: spec.text(op, "description"), ..Default::default() };
     let summary = [s(op, "summary"), s(op, "operationId")].into_iter().find(|x| !x.is_empty()).unwrap_or("");
     r.name = if opt.name_from_url || summary.is_empty() { format!("{} {path}", r.method) } else { summary.to_owned() };
 
     // operation parameters override path-level ones with the same (in, name)
     let mut params: IndexMap<(String, String), &Value> = IndexMap::new();
-    for p in arr(item, "parameters").iter().chain(arr(op, "parameters")) {
+    for p in arr(item, "parameters").iter().take(MAX_PARAMS).chain(arr(op, "parameters").iter().take(MAX_PARAMS)) {
         if let Some(p) = spec.deref(p) {
             params.insert((st(p, "in"), st(p, "name")), p);
         }
@@ -418,9 +474,9 @@ fn operation<'a>(spec: &Spec<'a>, opt: &OpenApiOptions, path: &str, method: &str
     let mut cookies = vec![];
     for ((place, name), p) in &params {
         let schema = spec.get(p, "schema").unwrap_or(*p);
-        let explicit = if opt.use_examples { spec.example_of(p).or_else(|| p.get("x-example").cloned()) } else { None };
+        let explicit = if opt.use_examples { spec.example_of(p).or_else(|| p.get("x-example").map(|v| spec.copy(v))) } else { None };
         let value = explicit.unwrap_or_else(|| spec.sample(schema, opt.use_examples));
-        let row = KeyValue { enabled: flag(p, "required") || place == "path" || opt.enable_optional_parameters, key: name.clone(), value: param_text(&value), description: st(p, "description") };
+        let row = KeyValue { enabled: flag(p, "required") || place == "path" || opt.enable_optional_parameters, key: name.clone(), value: param_text(&value), description: spec.text(p, "description") };
         match place.as_str() {
             "query" => r.params.push(row),
             "path" => r.path_vars.push(row),
@@ -476,14 +532,14 @@ fn operation<'a>(spec: &Spec<'a>, opt: &OpenApiOptions, path: &str, method: &str
 
     // responses become saved examples
     let mut accept = produces;
-    for (code, resp) in obj(op, "responses") {
+    for (code, resp) in obj(op, "responses").take(100) {
         let Some(resp) = spec.deref(resp) else { continue };
         let status: u16 = code.parse().unwrap_or_else(|_| if code.starts_with('2') { 200 } else { 0 });
         let mut headers: Vec<KeyValue> = vec![];
         let mut body = String::new();
         let media = if v2 {
             let mime = accept.clone().unwrap_or_else(|| "application/json".into());
-            let ex = resp.pointer("/examples").and_then(Value::as_object).and_then(|o| o.values().next()).cloned()
+            let ex = resp.pointer("/examples").and_then(Value::as_object).and_then(|o| o.values().next()).map(|v| spec.copy(v))
                 .or_else(|| resp.get("schema").map(|s| spec.sample(s, opt.use_examples)));
             ex.map(|e| (mime, e))
         } else {
@@ -499,15 +555,17 @@ fn operation<'a>(spec: &Spec<'a>, opt: &OpenApiOptions, path: &str, method: &str
             headers.push(KeyValue::new("Content-Type", mime));
             body = match e { Value::Null => String::new(), Value::String(s) => s, other => pretty(&other) };
         }
-        for (h, def) in obj(resp, "headers") {
+        for (h, def) in obj(resp, "headers").take(100) {
             if let Some(def) = spec.deref(def) {
                 let schema = def.get("schema").unwrap_or(def);
                 headers.push(KeyValue::new(h.clone(), param_text(&spec.sample(schema, true))));
             }
         }
         let request_body = match &r.body { Body::Raw { text, .. } => text.clone(), Body::UrlEncoded { fields } => form_body(fields), _ => String::new() };
-        let desc = st(resp, "description");
-        r.examples.push(Example { id: new_id(), name: if desc.is_empty() { code.clone() } else { desc.lines().next().unwrap_or("").to_owned() }, method: r.method.clone(), url: r.url.clone(), request_body, status, reason: String::new(), headers, body });
+        let desc = spec.text(resp, "description");
+        // each example repeats the request body
+        let request_body = if spec.charge(request_body.len()) { request_body } else { String::new() };
+        r.examples.push(Example { id: new_id(), name: if desc.is_empty() { code.clone() } else { desc.lines().next().unwrap_or("").to_owned() }, method: r.method.clone(), url: r.url.clone(), request_body, status, reason: String::new(), headers, body, ..Default::default() });
     }
     if let Some(a) = accept {
         r.headers.push(KeyValue::new("Accept", a));
@@ -515,6 +573,7 @@ fn operation<'a>(spec: &Spec<'a>, opt: &OpenApiOptions, path: &str, method: &str
     if op.get("callbacks").is_some() {
         spec.warn(format!("callbacks of {} {path} were not imported", r.method));
     }
+    mark(&mut r, path, op, webhook);
     r
 }
 

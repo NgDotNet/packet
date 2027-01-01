@@ -125,9 +125,24 @@ fn oauth2(ui: &mut Ui, app: &mut AppState, c: &mut OAuth2, ctx: &Ctx) {
     let p = pal(ui.ctx());
     widgets::card(ui, |ui| {
         widgets::caption(ui, "Current token");
-        if c.token.access_token.is_empty() {
+        // A named token lives in memory and is shared by every request using the same name.
+        let resolved = (!c.credentials_id.is_empty()).then(|| app.scopes_of(ctx.collection.as_deref(), "").resolve_all(c).unwrap_or_else(|_| c.clone()));
+        if let Some(cfg) = &resolved {
+            match app.engine.shared_token(cfg) {
+                Some(t) => {
+                    let head: String = t.access_token.chars().take(6).collect();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Shared \"{}\": {head}••••••••••", cfg.credentials_id)).monospace());
+                        if widgets::ghost(ui, "Copy").clicked() { ui.ctx().copy_text(t.access_token.clone()); app.toasts.info("Token copied"); }
+                        if widgets::ghost(ui, "Clear shared token").clicked() { app.engine.forget_shared_tokens(&cfg.credentials_id); c.token = Default::default(); }
+                    });
+                }
+                None => widgets::hint(ui, "No shared token yet. It is fetched on the first send, or with the button below, and kept until Packet closes."),
+            }
+        }
+        if resolved.is_none() && c.token.access_token.is_empty() {
             widgets::hint(ui, "No token yet. Configure a grant below, then request one.");
-        } else {
+        } else if resolved.is_none() {
             let head: String = c.token.access_token.chars().take(6).collect();
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{head}••••••••••")).monospace());
@@ -159,6 +174,8 @@ fn oauth2(ui: &mut Ui, app: &mut AppState, c: &mut OAuth2, ctx: &Ctx) {
         });
     });
     row(ui, ctx, "Token name", &mut c.token_name, false);
+    row(ui, ctx, "Share token as", &mut c.credentials_id, false);
+    widgets::form_row(ui, "", |ui| { ui.checkbox(&mut c.auto_fetch, "Get a token automatically when sending").on_hover_text("For sign-in grants your browser opens. Only for sends you start yourself."); });
     let interactive = matches!(c.grant, Grant::AuthorizationCode | Grant::AuthorizationCodePkce | Grant::Implicit);
     if interactive {
         row(ui, ctx, "Callback URL", &mut c.redirect_uri, false);
@@ -191,6 +208,20 @@ fn oauth2(ui: &mut Ui, app: &mut AppState, c: &mut OAuth2, ctx: &Ctx) {
         for (name, list) in [("Auth request parameters", &mut c.auth_params), ("Token request parameters", &mut c.token_params), ("Refresh request parameters", &mut c.refresh_params)] {
             widgets::caption(ui, name);
             Table::new(ui.scope_id().with(name)).vars(ctx.vars).show_tight(ui, list);
+        }
+        for (kind, title, list) in [("token", "Send token parameters in", &c.token_params), ("refresh", "Send refresh parameters in", &c.refresh_params)] {
+            let named: Vec<String> = list.iter().filter(|p| p.enabled && !p.key.is_empty()).map(|p| p.key.clone()).collect();
+            if named.is_empty() { continue; }
+            widgets::caption(ui, title);
+            for name in named {
+                let key = format!("{kind}:{name}");
+                let mut place = c.param_places.get(&key).copied().unwrap_or(Placement::Body);
+                let before = place;
+                placement(ui, &name, &mut place, &[(Placement::Body, "Body"), (Placement::Header, "Header"), (Placement::Query, "Query")]);
+                if place != before {
+                    if place == Placement::Body { c.param_places.shift_remove(&key); } else { c.param_places.insert(key, place); }
+                }
+            }
         }
         for (name, list) in [("Resources (one per line)", &mut c.resources), ("Audiences (one per line)", &mut c.audiences)] {
             widgets::caption(ui, name);

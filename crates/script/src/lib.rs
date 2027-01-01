@@ -3,12 +3,26 @@ use packet_core::{vars::Scopes, *};
 use futures_util::{future::BoxFuture, stream::{FuturesUnordered, StreamExt}, FutureExt};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
+mod api;
 mod native;
 mod sandbox;
 mod visualizer;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { PreRequest, PostResponse }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase { #[default] PreRequest, PostResponse }
+pub use api::{ApiItem, api};
+
+/// Where a script failed, for the editor. Lines and columns are 1-based positions in the script as written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptError {
+    /// The other position fields are 1-based; `phase` and `script` are filled in by the caller.
+    pub phase: Phase,
+    pub line: u32, pub column: u32, pub message: String,
+    /// `pm.test` name when the failure happened inside a test.
+    pub test: Option<String>,
+    /// Which script of the chain (index into `Located::scripts`); filled in by the caller.
+    pub script: usize,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Info { pub request_name: String, pub request_id: String, pub iteration: u32, pub iteration_count: u32, /** ancestors, outermost first */ pub location: Vec<String>, /** empty = no environment selected */ pub environment_name: String }
 pub struct Input { pub phase: Phase, pub code: String, pub scopes: Scopes, pub request: Request, pub response: Option<Response>, pub info: Info, /** pm.require packages: name -> source */ pub packages: vars::Map, pub timeout_ms: u64 }
@@ -17,6 +31,10 @@ pub struct Output {
     pub scopes: Scopes, /** possibly mutated by the script */ pub request: Request, pub tests: Vec<TestResult>, pub console: Vec<ConsoleEntry>,
     /// `Some(None)` stops a run; `Some(Some(name_or_id))` jumps.
     pub next_request: Option<Option<String>>, pub skip_request: bool, /** rendered HTML */ pub visualizer: Option<String>, pub error: Option<String>,
+    /// `pm.execution.stopRun()` was called.
+    pub stop_run: bool,
+    /// Positions of `error` and of failed tests.
+    pub errors: Vec<ScriptError>,
 }
 /// Services scripts may call back into; the engine crate implements this.
 pub trait Host: Send + Sync {
@@ -28,6 +46,8 @@ pub trait Host: Send + Sync {
     fn delete_cookie(&self, url: &str, name: Option<&str>) -> anyhow::Result<()>;
     fn vault_get(&self, key: &str) -> anyhow::Result<Option<String>>;
     fn vault_set(&self, key: &str, value: Option<&str>) -> anyhow::Result<()>;
+    /// Value of a `.env` / process variable, read with `pm.processEnv.get`.
+    fn process_env(&self, _key: &str) -> Option<String> { None }
     /// Runs `sql` against a configured dataset; returns column names and rows.
     fn dataset_query(&self, dataset: String, sql: String, params: Vec<serde_json::Value>) -> BoxFuture<'static, anyhow::Result<(Vec<String>, Vec<Vec<serde_json::Value>>)>> {
         let _ = (sql, params);

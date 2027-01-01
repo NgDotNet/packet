@@ -1,0 +1,43 @@
+type: collection.insomnia.rest/5.0
+name: Five
+meta:
+  id: wrk_5
+collection:
+  - name: Group
+    meta:
+      id: fld_1
+    headers:
+      - name: X-G
+        value: "1"
+    children:
+      - url: "{{ _.host }}/items"
+        name: List
+        meta:
+          id: req_1
+          description: lists
+        method: GET
+        scripts:
+          preRequest: insomnia.variables.set('p', 'insomnia.')
+        authentication:
+          type: bearer
+          token: "{{ _.token }}"
+  - url: https://a.test/g
+    name: Query
+    method: POST
+    body:
+      mimeType: application/graphql
+      text: '{"query":"{ a }","variables":{"x":1}}'
+    authentication:
+      type: wsse
+  - name: Socket
+    url: wss://a.test/ws
+    meta:
+      id: ws-req_1
+environments:
+  name: Base
+  data:
+    host: https://a.test
+  subEnvironments:
+    - name: Prod
+      data:
+        host: https://prod.test

@@ -1,12 +1,24 @@
 //! Settings pages (general, themes, shortcuts, data, certificates, proxy, about) and the trash.
-use crate::{state::AppState, theme::{self, pal}, views::{reqsettings, shortcuts}, widgets::{self, Icon}};
-use packet_core::{store::{Store, Trashed}, *};
+use super::{prefs, secretmgr};
+use crate::{state::AppState, theme::{self, pal}, views::reqsettings, widgets::{self, Icon}};
+use packet_core::{store::Trashed, *};
 use eframe::egui::{self, RichText, Stroke, Ui, vec2};
 
 #[derive(Default)]
-pub struct State { pub page: usize, pub cert: ClientCert }
+pub struct State {
+    pub page: usize,
+    pub cert: ClientCert,
+    pub recording: Option<crate::state::Action>,
+    pub key_error: Option<(crate::state::Action, String)>,
+    pub secret_status: Option<Result<packet_core::store::secrets::Status, String>>,
+    pub asked_status: bool,
+    pub managers: super::secretmgr::Page,
+    /// A dialog to show instead of this one.
+    pub open: Option<Box<super::Dialog>>,
+    pub close: bool,
+}
 
-const PAGES: [&str; 7] = ["General", "Themes", "Shortcuts", "Data", "Certificates", "Proxy", "About"];
+const PAGES: [&str; 8] = ["General", "Themes", "Shortcuts", "Data", "Certificates", "Proxy", "Secret managers", "About"];
 
 pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
     let h = (ui.ctx().content_rect().height() - 190.0).min(540.0);
@@ -19,7 +31,7 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
                 let (rect, r) = widgets::row(ui, 30.0, s.page == i);
                 ui.painter().text(rect.left_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, name, theme::ui_font(13.0), if s.page == i { p.text } else { p.dim });
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, s.page == i, *name));
-                if r.clicked() { s.page = i; }
+                if r.clicked() { s.page = i; s.recording = None; }
             }
         });
         ui.add_space(12.0);
@@ -30,11 +42,12 @@ pub fn ui(ui: &mut Ui, app: &mut AppState, s: &mut State) {
                 match s.page {
                     0 => general(ui, app),
                     1 => themes(ui, app),
-                    2 => keys(ui, app),
-                    3 => data(ui, app),
+                    2 => prefs::keys(ui, app, s),
+                    3 => prefs::data(ui, app, s),
                     4 => certificates(ui, app, s),
                     5 => proxy(ui, &mut app.settings.proxy),
-                    _ => about(ui),
+                    6 => secretmgr::ui(ui, app, s),
+                    _ => prefs::about(ui, app),
                 }
                 if app.settings != before { app.settings_changed(); }
             });
@@ -54,6 +67,12 @@ fn general(ui: &mut Ui, app: &mut AppState) {
     ui.checkbox(&mut app.ui.always_new_tab, "Always open requests in a new tab").on_hover_text("Otherwise a single click reuses the preview tab");
     let a = &mut app.settings;
     widgets::form_row(ui, "Script timeout (ms)", |ui| ui.add(egui::DragValue::new(&mut a.script_timeout_ms).range(100..=600_000)));
+    ui.checkbox(&mut a.use_os_env, "Let {{process.env.X}} read this computer's environment variables");
+    if a.use_os_env { ui.add(egui::Label::new(RichText::new("An imported collection can then send any of your environment variables to a server.").size(11.5).color(pal(ui.ctx()).warn)).wrap()); }
+    ui.add_space(10.0);
+    widgets::caption(ui, "Saving");
+    ui.checkbox(&mut a.auto_save, "Save changes automatically").on_hover_text("Requests that were never saved stay drafts");
+    if a.auto_save { widgets::form_row(ui, "Wait before saving (ms)", |ui| ui.add(egui::DragValue::new(&mut a.auto_save_ms).range(200..=60_000).speed(50))); }
     ui.add_space(10.0);
     widgets::caption(ui, "Files");
     widgets::form_row(ui, "Working directory", |ui| {
@@ -101,42 +120,6 @@ fn themes(ui: &mut Ui, app: &mut AppState) {
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             if r.clicked() { app.settings.theme = id.into(); }
         }
-    });
-}
-
-fn keys(ui: &mut Ui, app: &mut AppState) {
-    let p = pal(ui.ctx());
-    ui.checkbox(&mut app.ui.shortcuts_enabled, "Enable keyboard shortcuts");
-    ui.add_space(6.0);
-    egui::Grid::new("shortcuts").num_columns(2).striped(true).spacing([40.0, 6.0]).show(ui, |ui| {
-        for (a, name, _) in shortcuts::SHORTCUTS {
-            if name.ends_with("(alt)") { continue; }
-            ui.label(*name);
-            ui.label(RichText::new(shortcuts::text(ui.ctx(), *a)).monospace().color(p.dim));
-            ui.end_row();
-        }
-        for (name, keys) in [("Find in editor", "Cmd/Ctrl+F"), ("Editor: toggle comment / format", "Cmd/Ctrl+/ / Cmd/Ctrl+B"), ("Editor: delete / duplicate line", "Cmd/Ctrl+D / Cmd/Ctrl+Shift+D"), ("Editor: indent / outdent", "Tab / Shift+Tab"), ("Editor: fold / unfold block", "Option+L / Option+Shift+L"), ("Editor: fold / unfold all", "Option+0 / Option+Shift+0"), ("Collection tree: duplicate / group / delete", "Cmd/Ctrl+D / G / Delete"), ("Collection tree: move up / down", "Cmd/Ctrl+Shift+Arrows")] {
-            ui.label(name);
-            ui.label(RichText::new(keys).monospace().color(p.dim));
-            ui.end_row();
-        }
-    });
-}
-
-fn data(ui: &mut Ui, app: &mut AppState) {
-    widgets::caption(ui, "Vault file");
-    ui.add(egui::Label::new(RichText::new(app.vault_path().display().to_string()).monospace()).wrap().selectable(true));
-    ui.add_space(10.0);
-    widgets::caption(ui, "Workspace folder");
-    ui.add(egui::Label::new(RichText::new(app.store.root.display().to_string()).monospace()).wrap().selectable(true));
-    widgets::hint(ui, "Plain JSON files, safe to keep under version control. Secrets typed into requests or variables are stored there unencrypted; use the Vault for secrets.");
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        if widgets::secondary(ui, "Export whole workspace…").clicked() {
-            let bytes = serde_json::to_vec_pretty(&app.ws).unwrap_or_default();
-            app.bg.save_as("workspace.json", bytes);
-        }
-        if widgets::secondary(ui, "Clear cookies").clicked() { app.jar.0.write().clear(); app.save_cookies(); app.toasts.success("Cookies cleared"); }
     });
 }
 
@@ -218,14 +201,6 @@ fn proxy(ui: &mut Ui, x: &mut ProxySettings) {
     });
 }
 
-fn about(ui: &mut Ui) {
-    widgets::title(ui, "Packet");
-    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-    widgets::hint(ui, "A local-first API client. Everything stays on this computer: no account, no telemetry.");
-    ui.add_space(8.0);
-    ui.label(RichText::new(format!("App data: {}", Store::app_dir().display())).monospace().size(11.5));
-}
-
 pub fn trash(ui: &mut Ui, app: &mut AppState, list: &mut Vec<Trashed>) {
     let p = pal(ui.ctx());
     if list.is_empty() { widgets::empty_state(ui, Icon::Trash, "Trash is empty", "Deleted collections and environments can be restored from here."); ui.add_space(30.0); return; }
@@ -239,8 +214,8 @@ pub fn trash(ui: &mut Ui, app: &mut AppState, list: &mut Vec<Trashed>) {
                 ui.label(RichText::new(when).color(p.faint).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::secondary(ui, "Restore").clicked() {
-                        match app.store.restore(&t.id).and_then(|_| Store::open(&app.store.root)) {
-                            Ok((_, ws)) => { app.ws.collections = ws.collections; app.ws.environments = ws.environments; restored = true; app.toasts.success(format!("Restored “{}”", t.name)); }
+                        match app.store.restore(&t.id) {
+                            Ok(()) => { app.load_restored(&t.kind, &t.id); restored = true; app.toasts.success(format!("Restored “{}”", t.name)); }
                             Err(e) => app.toasts.error(format!("Restore failed: {e}")),
                         }
                     }

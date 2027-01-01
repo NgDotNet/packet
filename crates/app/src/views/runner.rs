@@ -1,8 +1,10 @@
 //! Collection runner: pick and order requests, run them with data, inspect and compare results.
 mod config;
+mod detail;
+mod options;
 mod results;
 
-use crate::{state::AppState, views::pagekit as kit, widgets::{self, Icon}};
+use crate::{state::AppState, views::{pagekit as kit, prompts::Pending}, widgets::{self, Icon}};
 use packet_core::{Id, Item, vars::Map};
 use packet_engine::{SendResult, runner};
 use eframe::egui::Ui;
@@ -22,11 +24,14 @@ const BODIES: usize = 1000;
 pub struct Config {
     pub collection: Id, pub folder: Option<Id>, pub env: String, pub iterations: u32, pub delay_ms: u64, pub data_file: String,
     pub stop_on_failure: bool, pub persist_variables: bool, pub save_responses: bool, pub use_cookies: bool, pub save_cookies: bool,
+    pub tags_include: Vec<String>, pub tags_exclude: Vec<String>, pub report_details: bool,
+    /// Of the collection's own environments: `@active`, empty for none, or an id.
+    pub collection_env: String,
     /// Per collection/folder: request order and ticks.
     pub order: IndexMap<String, Vec<(Id, bool)>>,
 }
 impl Default for Config {
-    fn default() -> Self { Self { collection: String::new(), folder: None, env: "@active".into(), iterations: 1, delay_ms: 0, data_file: String::new(), stop_on_failure: false, persist_variables: true, save_responses: true, use_cookies: true, save_cookies: true, order: Default::default() } }
+    fn default() -> Self { Self { collection: String::new(), folder: None, env: "@active".into(), iterations: 1, delay_ms: 0, data_file: String::new(), stop_on_failure: false, persist_variables: true, save_responses: true, use_cookies: true, save_cookies: true, tags_include: vec![], tags_exclude: vec![], report_details: false, collection_env: "@active".into(), order: Default::default() } }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -45,6 +50,8 @@ pub struct Run {
     pub cancel: CancellationToken,
     pub pause: Option<watch::Sender<bool>>,
     pub running: bool,
+    /// Environments the run used, to write changed variables back to them.
+    pub env_id: Option<Id>, pub collection_env: Option<Id>, pub env_before: Map,
 }
 impl Run { pub fn paused(&self) -> bool { self.pause.as_ref().is_some_and(|p| *p.borrow()) } }
 
@@ -52,6 +59,8 @@ impl Run { pub fn paused(&self) -> bool { self.pause.as_ref().is_some_and(|p| *p
 pub enum Tab { #[default] Results, History }
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Filter { #[default] All, Failed, Passed, Skipped }
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum View { #[default] Body, Request, Response }
 
 #[derive(Default)]
 pub struct State {
@@ -65,6 +74,7 @@ pub struct State {
     pub selected: Option<usize>,
     pub shown_history: Option<Id>,
     pub body: Option<(usize, Arc<String>)>,
+    pub view: View,
 }
 
 impl State {
@@ -115,26 +125,37 @@ impl State {
         });
     }
 
-    pub fn start(&mut self, app: &mut AppState) {
+    pub fn start(&mut self, app: &mut AppState) { self.start_with(app, Default::default()) }
+
+    /// Starts the run, first asking for any `{{?Label}}` that `prompts` does not answer.
+    pub fn start_with(&mut self, app: &mut AppState, prompts: Map) {
         let Some(c) = app.collection(&self.cfg.collection).cloned() else { return app.toasts.error("Choose a collection to run") };
-        let picks = self.picks(app);
-        let requests: Vec<Id> = picks.iter().filter(|p| p.1).map(|p| p.0.clone()).collect();
-        if requests.is_empty() { return app.toasts.error("Tick at least one request"); }
+        if !self.picks(app).iter().any(|p| p.1) { return app.toasts.error("Tick at least one request"); }
+        let requests = self.planned(app);
+        if requests.is_empty() { return app.toasts.error("No ticked request matches the chosen tags"); }
         if let Some(r) = &self.run { if r.running { return; } }
+        let ws = self.run_workspace(app);
+        let missing: Vec<String> = kit::missing_prompts(&app.engine, &ws, &c, &requests).into_iter().filter(|l| !prompts.contains_key(l)).collect();
+        if !missing.is_empty() {
+            app.ask_for(Pending::Run, missing);
+            return;
+        }
         kit::save(app, CONFIG, &self.cfg);
         let generation = kit::generation();
         let cancel = CancellationToken::new();
         let (pause, paused) = watch::channel(false);
         let options = runner::Options {
             iterations: self.cfg.iterations.max(1), delay_ms: self.cfg.delay_ms, data_file: Some(self.cfg.data_file.clone()).filter(|p| !p.is_empty()), requests,
-            stop_on_failure: self.cfg.stop_on_failure, persist_variables: self.cfg.persist_variables, save_responses: self.cfg.save_responses, use_cookies: self.cfg.use_cookies, pause: Some(paused),
+            stop_on_failure: self.cfg.stop_on_failure, persist_variables: self.cfg.persist_variables, save_responses: self.cfg.save_responses, use_cookies: self.cfg.use_cookies, pause: Some(paused), report_details: self.cfg.report_details, prompts,
+            ..Default::default()
         };
-        self.run = Some(Run { generation, collection: c.id.clone(), cancel: cancel.clone(), pause: Some(pause), running: true, ..Default::default() });
+        let env_before = packet_engine::scopes_for(&ws, Some(&c)).environment;
+        self.run = Some(Run { generation, collection: c.id.clone(), cancel: cancel.clone(), pause: Some(pause), running: true, env_id: ws.active_env.clone(), collection_env: ws.collection_envs.get(&c.id).cloned(), env_before, ..Default::default() });
         self.tab = Tab::Results;
         self.selected = None;
         self.body = None;
         let engine = app.engine.clone();
-        let ws = Arc::new(kit::workspace_for(app, &self.cfg.env));
+        let ws = Arc::new(ws);
         let bg = app.bg.clone();
         app.bg.handle.spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -171,14 +192,14 @@ fn on_event(app: &mut AppState, generation: u64, event: runner::Event) {
 fn finished(app: &mut AppState, report: runner::Report) {
     let secrets = kit::secrets(app);
     let persist = app.runner.cfg.persist_variables;
-    let env = app.runner.cfg.env.clone();
     let save_cookies = app.runner.cfg.save_cookies && app.runner.cfg.use_cookies;
     let Some(run) = &mut app.runner.run else { return };
     run.running = false;
     run.report = Some(report.clone());
     let collection = run.collection.clone();
     let last = run.steps.iter().rev().find(|s| !s.result.skipped).map(|s| s.result.scopes.clone());
-    if persist && let Some(scopes) = last { keep_variables(app, &env, &collection, &scopes); }
+    let used = (run.env_id.clone(), run.collection_env.clone(), std::mem::take(&mut run.env_before));
+    if persist && let Some(scopes) = last { keep_variables(app, used, &collection, &scopes); }
     if save_cookies && app.persist { app.save_cookies(); }
     let mut stored = report;
     kit::redact_report(&mut stored, &secrets);
@@ -189,15 +210,18 @@ fn finished(app: &mut AppState, report: runner::Report) {
     app.runner.history = history;
 }
 
-/// Writes variables that the run changed back to the workspace.
-fn keep_variables(app: &mut AppState, env: &str, collection: &str, scopes: &packet_core::vars::Scopes) {
-    let env_id = match env { "@active" => app.ws.active_env.clone(), "" => None, x => Some(x.to_owned()) };
+/// Writes variables that the run changed back to the workspace, into the environments the run used.
+fn keep_variables(app: &mut AppState, (env_id, collection_env, before): (Option<Id>, Option<Id>, Map), collection: &str, scopes: &packet_core::vars::Scopes) {
     let changed = |vars: &[packet_core::Variable], new: &Map| -> Vec<(String, String)> {
         new.iter().filter(|(k, v)| vars.iter().find(|x| &&x.key == k).map(|x| &x.value) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect()
     };
-    if let Some(id) = env_id && let Some(e) = app.ws.environments.iter().find(|e| e.id == id) {
-        for (k, v) in changed(&e.variables, &scopes.environment) { app.set_variable(Some(&id), &k, &v); }
-    }
+    let chosen = (app.ws.active_env.clone(), app.ws.collection_envs.clone());
+    app.ws.active_env = env_id;
+    match collection_env { Some(id) => { app.ws.collection_envs.insert(collection.to_owned(), id); } None => { app.ws.collection_envs.shift_remove(collection); } }
+    let wrote = packet_engine::write_environment(&mut app.ws, Some(collection), &before, &scopes.environment);
+    (app.ws.active_env, app.ws.collection_envs) = chosen;
+    if let Some(id) = &wrote.workspace { app.save_environment(id); }
+    if wrote.collection.is_some() { app.save_collection(collection); }
     for (k, v) in changed(&app.ws.globals, &scopes.globals) { app.set_variable(None, &k, &v); }
     let Some(c) = app.collection_mut(collection) else { return };
     let diff = changed(&c.variables, &scopes.collection);
@@ -229,3 +253,23 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
 }
 
 pub fn demo(app: &mut AppState) { config::demo(app) }
+
+/// Tags, report details and a run stopped by a script.
+pub fn demo_tags(app: &mut AppState) {
+    for (id, tags) in [("r-list", &["smoke"][..]), ("r-create", &["smoke", "write"]), ("r-pay", &["write", "payments"])] {
+        if let Some(Item::Request(r)) = app.collection_mut("c-orders").and_then(|c| c.find_mut(id)) { r.tags = tags.iter().map(|t| t.to_string()).collect(); }
+    }
+    config::demo(app);
+    let s = &mut app.runner;
+    s.cfg.tags_include = vec!["smoke".into(), "write".into()];
+    s.cfg.tags_exclude = vec!["payments".into()];
+    s.cfg.report_details = true;
+    if let Some(report) = s.run.as_mut().and_then(|r| r.report.as_mut()) {
+        report.stopped_by = Some("Get order".into());
+        if let Some(step) = report.steps.get_mut(11) {
+            let header = |k: &str, v: &str| packet_core::KeyValue::new(k, v);
+            step.detail = Some(runner::Detail { request_headers: vec![header("Accept", "application/json"), header("Authorization", "Bearer ***")], request_body: "{\"express\": true}".into(), response_headers: vec![header("content-type", "application/json")], response_body: "{\"error\": \"locked\"}".into() });
+        }
+    }
+    s.view = View::Request;
+}

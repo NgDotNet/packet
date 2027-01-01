@@ -1,6 +1,8 @@
 //! API Specs: OpenAPI files in `<workspace>/specs` with lint, outline, generation, drift and docs.
 mod editor;
 pub mod panels;
+mod review;
+pub mod sync;
 
 use crate::{state::AppState, theme::{self, pal}, widgets::{self, Icon, Kind, confirm::Confirm, highlight::Lang}};
 use packet_convert::lint::{self, Finding};
@@ -11,6 +13,10 @@ use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Tab { #[default] Lint, Outline, Drift, Docs, Secrets, Ruleset }
+
+/// The two halves of the page.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Page { #[default] Files, Sync }
 
 #[derive(Clone)]
 pub struct SecretFinding { pub file: String, pub line: usize, pub rule: String }
@@ -39,6 +45,11 @@ pub struct State {
     pub cache: CommonMarkCache,
     pub secrets: Option<Vec<SecretFinding>>,
     pub scanning: bool,
+    pub page: Page,
+    pub sync: sync::State,
+    /// Web address for a new specification.
+    pub url: Option<String>,
+    pub fetching: bool,
 }
 
 fn dir(app: &AppState) -> PathBuf { app.store.root.join("specs") }
@@ -102,6 +113,51 @@ fn import_file(app: &mut AppState) {
     });
 }
 
+/// Downloads a document into a new file of the workspace.
+pub fn from_url(app: &mut AppState, address: String) {
+    if app.apispecs.fetching { return; }
+    app.apispecs.fetching = true;
+    let (engine, root) = (app.engine.clone(), app.store.root.clone());
+    app.bg.spawn(async move { packet_engine::fetch::document(&engine, &address, Default::default()).await.map_err(|e| format!("{e:#}")) }, move |app, r| {
+        app.apispecs.fetching = false;
+        if app.store.root != root { return; }
+        match r.and_then(|(name, bytes)| String::from_utf8(bytes).map(|t| (name, t)).map_err(|_| "The document is not text".into())) {
+            Err(e) => app.toasts.error(e),
+            Ok((name, text)) => {
+                let name = free_name(app, &name);
+                app.apispecs.url = None;
+                app.apispecs.page = Page::Files;
+                add(app, &name, &text);
+            }
+        }
+    });
+}
+
+fn free_name(app: &AppState, name: &str) -> String {
+    let name = if is_spec(name) { name.to_owned() } else { format!("{}.yaml", name.trim_start_matches('.')) };
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, "yaml"));
+    let mut out = name.clone();
+    let mut n = 2;
+    while dir(app).join(&out).exists() { out = format!("{stem}-{n}.{ext}"); n += 1; }
+    out
+}
+
+fn url_bar(ui: &mut Ui, app: &mut AppState) {
+    let Some(mut url) = app.apispecs.url.take() else { return };
+    let busy = app.apispecs.fetching;
+    let (mut go, mut close) = (false, false);
+    ui.horizontal(|ui| {
+        let r = widgets::input(ui, &mut url, "https://example.com/openapi.yaml", (ui.available_width() - 170.0).max(160.0));
+        if url.is_empty() && ui.memory(|m| m.focused().is_none()) { r.request_focus(); }
+        go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_enabled_ui(!busy, |ui| go |= widgets::button(ui, Kind::Primary, None, if busy { "Downloading…" } else { "Download" }).clicked());
+        close = widgets::ghost(ui, "Cancel").clicked();
+    });
+    ui.add_space(6.0);
+    if !close { app.apispecs.url = Some(url.clone()); }
+    if go && !url.trim().is_empty() { from_url(app, url); }
+}
+
 /// Starts linting once typing pauses.
 pub fn lint_now(app: &mut AppState) {
     app.apispecs.lint_due = None;
@@ -137,11 +193,18 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
         list(app);
         if app.apispecs.current.is_none() && let Some(f) = app.apispecs.files.first().cloned() { open(app, &f); }
     }
+    app.apispecs.sync.follow(&app.store.root);
     ui.horizontal(|ui| {
         widgets::title(ui, "API Specs");
+        ui.add_space(6.0);
+        let found = app.apispecs.sync.found.len();
+        let label = if found == 0 { "Sync".to_owned() } else { format!("Sync ({found})") };
+        widgets::segmented(ui, &mut app.apispecs.page, &[(Page::Files, "Files"), (Page::Sync, &label)]);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if app.apispecs.page == Page::Sync { return; }
             if app.apispecs.current.is_some() && widgets::button(ui, Kind::Primary, Some(Icon::Collections), "Generate collection").clicked() { panels::generate(app); }
             if widgets::button(ui, Kind::Secondary, Some(Icon::Import), "Import file").clicked() { import_file(app); }
+            if widgets::secondary(ui, "From URL").clicked() { app.apispecs.url = Some(String::new()); }
             ui.menu_button("From collection ⏷", |ui| {
                 if app.ws.collections.is_empty() { ui.label("No collections in this workspace"); }
                 for c in app.ws.collections.clone() {
@@ -155,6 +218,8 @@ pub fn ui(ui: &mut Ui, app: &mut AppState) {
         });
     });
     ui.add_space(8.0);
+    if app.apispecs.page == Page::Sync { return review::ui(ui, app); }
+    url_bar(ui, app);
     if app.apispecs.files.is_empty() {
         widgets::empty_state(ui, Icon::Spec, "Design and check your API", "OpenAPI files live in this workspace. Lint them, generate a collection, compare the two and publish HTML documentation.");
         ui.add_space(14.0);
@@ -225,6 +290,22 @@ pub fn save_ruleset(app: &mut AppState) {
 }
 
 const DEMO: &str = "openapi: 3.0.3\ninfo:\n  title: Orders API\n  version: 2.1.0\nservers:\n  - url: https://api.example.com/v1\npaths:\n  /orders:\n    get:\n      summary: List orders\n      operationId: listOrders\n      parameters:\n        - name: limit\n          in: query\n          schema: { type: integer, maximum: 100 }\n      responses:\n        '200':\n          description: A page of orders\n    post:\n      summary: Create order\n      requestBody:\n        content:\n          application/json:\n            schema:\n              $ref: '#/components/schemas/Order'\n      responses:\n        '201':\n          description: Created\n  /orders/{orderId}:\n    get:\n      operationId: getOrder\n      parameters:\n        - name: orderId\n          in: path\n          required: true\n          schema: { type: string }\n      responses:\n        '200':\n          description: One order\ncomponents:\n  schemas:\n    Order:\n      type: object\n      required: [customer]\n      properties:\n        customer: { type: string }\n        total: { type: integer }\n";
+
+/// A collection linked to the document, with a newer document waiting for review.
+pub fn demo_sync(app: &mut AppState) {
+    demo(app);
+    let imported = match packet_convert::import::openapi_with("orders.yaml", DEMO, &Default::default()) { Ok(i) => i, Err(e) => return app.toasts.error(format!("{e:#}")) };
+    let Some(mut c) = imported.collections.into_iter().next() else { return };
+    c.id = "c-spec".into();
+    c.name = "Orders (from spec)".into();
+    app.upsert_collection(c);
+    app.apispecs.sync.follow(&app.store.root);
+    sync::link(app, "c-spec", "specs/orders.yaml", Some(DEMO));
+    let newer = DEMO.replace("summary: List orders", "summary: List all orders").replace("maximum: 100 }", "maximum: 100 }\n        - name: status\n          in: query\n          schema: { type: string }").replace("/orders/{orderId}:", "/invoices:");
+    app.apispecs.sync.found.insert("c-spec".into());
+    app.apispecs.page = Page::Sync;
+    sync::open_review(app, "c-spec", newer);
+}
 
 pub fn demo(app: &mut AppState) {
     add(app, "orders.yaml", DEMO);

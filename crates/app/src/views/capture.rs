@@ -133,7 +133,7 @@ impl State {
             let parsed = url::Url::parse(&r.url).ok();
             r.name = format!("{} {}", r.method, parsed.as_ref().map_or(r.url.as_str(), |u| u.path()));
             if let Some(resp) = &e.response {
-                r.examples = vec![Example { id: new_id(), name: format!("{} {}", resp.status, resp.reason), method: r.method.clone(), url: resp.sent.url.clone(), request_body: resp.sent.body_preview.clone(), status: resp.status, reason: resp.reason.clone(), headers: resp.headers.clone(), body: resp.text() }];
+                r.examples = vec![Example { id: new_id(), name: format!("{} {}", resp.status, resp.reason), method: r.method.clone(), url: resp.sent.url.clone(), request_body: resp.sent.body_preview.clone(), status: resp.status, reason: resp.reason.clone(), headers: resp.headers.clone(), body: resp.text(), ..Default::default() }];
             }
             let host = parsed.and_then(|u| u.host_str().map(str::to_owned)).filter(|_| self.cfg.group_by_host);
             let items = match host {

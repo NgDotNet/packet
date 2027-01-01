@@ -3,7 +3,7 @@ mod load;
 mod run;
 
 use anyhow::{Context, Result};
-use packet_core::{store::Store, *};
+use packet_core::{store::{Store, write_atomic}, *};
 use packet_engine::{mcp_http, mcp_server, mock, webhook};
 use clap::{Parser, Subcommand};
 use std::{io::Write, sync::Arc};
@@ -24,9 +24,17 @@ enum Command {
     Run(run::RunArgs),
     /// Load test a collection
     Perf(run::PerfArgs),
-    /// Serve a collection's saved examples on 127.0.0.1
+    /// Serve saved examples of a collection or OpenAPI file, or a saved mock, on 127.0.0.1
     Mock {
-        collection: String,
+        /// Collection or OpenAPI/Swagger file, or workspace collection name/id
+        #[arg(required_unless_present = "saved")]
+        collection: Option<String>,
+        /// A mock of the workspace (mock-servers.json), by name or id; its own options apply
+        #[arg(long, conflicts_with = "collection")]
+        saved: Option<String>,
+        /// Print why each response was chosen or rejected
+        #[arg(long)]
+        trace: bool,
         #[command(flatten)]
         vars: load::Vars,
         #[arg(short, long, default_value_t = 4010)]
@@ -83,7 +91,7 @@ enum Command {
         #[arg(long)]
         allow_mutations: bool,
     },
-    /// Convert a file (collection, OpenAPI, HAR, cURL, ...) into the workspace or a directory
+    /// Convert a file, ZIP or folder (Postman, Bruno, Insomnia, OpenAPI, HAR, cURL, ...) into the workspace or a directory
     Import {
         file: String,
         /// Write JSON files here instead of into the workspace
@@ -93,11 +101,35 @@ enum Command {
     /// Export a collection or environment
     Export {
         item: String,
-        /// v21, openapi, environment, native
+        /// v21 (Postman), bruno, bruno-zip, opencollection, openapi, environment, native
         #[arg(short, long, default_value = "v21")]
         format: String,
         #[arg(short, long)]
         out: Option<String>,
+        /// Bruno formats: also write the workspace environments
+        #[arg(long)]
+        with_environments: bool,
+    },
+    /// Convert a workspace of an older Packet to one file per request, or undo that
+    Convert {
+        /// Put the original files back; the converted ones are moved into the backup folder
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Write the workspace to a ZIP archive
+    Backup {
+        #[arg(short, long)]
+        out: std::path::PathBuf,
+        /// Also `.env`, cookies, history and secret values, in plain text
+        #[arg(long)]
+        include_secrets: bool,
+    },
+    /// Unpack a backup into an empty or new directory
+    Restore {
+        file: String,
+        /// Defaults to the directory of --workspace
+        #[arg(long)]
+        into: Option<std::path::PathBuf>,
     },
     /// Generate a code snippet for one request
     Codegen {
@@ -150,6 +182,9 @@ enum Command {
         include: bool,
         #[arg(short = 'k', long)]
         insecure: bool,
+        /// Answer for {{?Label}}; repeatable
+        #[arg(long = "prompt", value_name = "LABEL=VALUE")]
+        prompts: Vec<String>,
         #[command(flatten)]
         vars: load::Vars,
     },
@@ -174,6 +209,7 @@ fn file_safe(name: &str) -> String {
 fn import(workspace: Option<&str>, file: &str, out: Option<std::path::PathBuf>) -> Result<()> {
     let imported = load::import_file(file)?;
     for w in &imported.warnings { eprintln!("warning: {w}"); }
+    anyhow::ensure!(!imported.collections.is_empty() || !imported.environments.is_empty() || !imported.globals.is_empty(), "nothing in '{file}' could be imported");
     match out {
         Some(dir) => {
             std::fs::create_dir_all(&dir)?;
@@ -190,6 +226,7 @@ fn import(workspace: Option<&str>, file: &str, out: Option<std::path::PathBuf>) 
         }
         None => {
             let dir = load::workspace_dir(workspace);
+            load::ask_to_convert(&dir)?;
             std::fs::create_dir_all(&dir)?;
             let (store, mut ws) = Store::open(&dir)?;
             for c in &imported.collections { store.save_collection(c)?; }
@@ -201,6 +238,38 @@ fn import(workspace: Option<&str>, file: &str, out: Option<std::path::PathBuf>) 
             }
             println!("imported {} ({} collections, {} environments, {} globals) into {}", imported.format, imported.collections.len(), imported.environments.len(), imported.globals.len(), dir.display());
         }
+    }
+    Ok(())
+}
+
+fn export_bruno(c: &Collection, ws: &packet_core::store::Workspace, format: &str, out: Option<&str>, with_environments: bool) -> Result<()> {
+    use packet_convert::export as bruno;
+    let mut environments = c.environments.clone();
+    if with_environments {
+        environments.extend(ws.environments.iter().filter(|e| !c.environments.iter().any(|x| x.name == e.name)).cloned());
+    }
+    let (bytes, warnings) = match format {
+        "bruno-zip" => {
+            anyhow::ensure!(out.is_some(), "bruno-zip needs --out <file.zip>");
+            bruno::bruno_zip(c, &environments)?
+        }
+        "bruno" => { let (t, w) = bruno::bruno_json(c, &environments); (t.into_bytes(), w) }
+        _ => { let (t, w) = bruno::opencollection(c, &environments); (t.into_bytes(), w) }
+    };
+    for w in warnings { eprintln!("warning: {w}"); }
+    emit(out, &bytes)
+}
+
+fn backup(workspace: Option<&str>, out: &std::path::Path, include_secrets: bool) -> Result<()> {
+    let (store, ws) = load::workspace(workspace)?;
+    anyhow::ensure!(store.root.is_dir(), "no workspace at {}", store.root.display());
+    anyhow::ensure!(!out.exists(), "{} already exists", out.display());
+    write_atomic(out, &store.backup_zip(include_secrets)?)?;
+    println!("wrote {}", out.display());
+    let typed = packet_core::store::typed_credentials(&ws.collections);
+    if !include_secrets && !typed.is_empty() {
+        eprintln!("warning: credentials typed straight into {} item(s) are still in the backup:", typed.len());
+        for name in typed { eprintln!("  {name}"); }
     }
     Ok(())
 }
@@ -284,7 +353,7 @@ async fn query(workspace: Option<&str>, dataset: String, sql: String, params: Ve
     Ok(())
 }
 
-struct SendArgs { target: String, method: Option<String>, headers: Vec<String>, data: Option<String>, include: bool, insecure: bool, vars: load::Vars }
+struct SendArgs { target: String, method: Option<String>, headers: Vec<String>, data: Option<String>, include: bool, insecure: bool, prompts: Vec<String>, vars: load::Vars }
 
 async fn send(workspace: Option<&str>, a: SendArgs) -> Result<i32> {
     let (store, mut ws) = load::workspace(workspace)?;
@@ -317,10 +386,12 @@ async fn send(workspace: Option<&str>, a: SendArgs) -> Result<i32> {
         let lang = if text.trim_start().starts_with(['{', '[']) { RawLang::Json } else { RawLang::Text };
         located.request.body = Body::Raw { lang, text };
     }
-    let mut settings = Store::load_settings();
+    if let Some(c) = &collection { a.vars.for_collection(&mut ws, c, "")?; } else { a.vars.for_collection(&mut ws, &Collection::default(), "")?; }
+    let mut settings = a.vars.settings();
     if a.insecure { settings.request.verify_tls = Some(false); }
     let engine = load::engine_for(settings, &ws, &store)?;
-    let scopes = packet_engine::scopes_for(&ws, collection.as_ref());
+    let mut scopes = packet_engine::scopes_for(&ws, collection.as_ref());
+    scopes.prompts = load::prompts(&a.prompts)?;
     let info = packet_script::Info { request_name: located.request.name.clone(), request_id: located.request.id.clone(), iteration_count: 1, location: located.path.clone(), ..Default::default() };
     let result = engine.send(located, scopes, info, Arc::new(ws), run::interrupt()).await;
     if let Some(e) = &result.error { eprintln!("error: {e}"); }
@@ -336,28 +407,45 @@ async fn send(workspace: Option<&str>, a: SendArgs) -> Result<i32> {
     Ok(i32::from(result.error.is_some() || result.tests.iter().any(|t| !t.passed && !t.skipped)))
 }
 
+async fn serve_log(rx: &mut tokio::sync::mpsc::UnboundedReceiver<mock::Hit>, trace: bool, cancel: tokio_util::sync::CancellationToken) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(h) = rx.recv() => {
+                println!("{} {} -> {} {}", h.method, h.path, h.status, h.matched.unwrap_or_default());
+                if trace { for line in &h.trace { println!("    {line}"); } }
+            }
+        }
+    }
+}
+
 async fn dispatch(cli: Cli) -> Result<i32> {
     let workspace = cli.workspace.as_deref();
     match cli.command {
         Command::Run(a) => return run::run(workspace, a).await,
         Command::Perf(a) => return run::perf(workspace, a).await,
-        Command::Mock { collection, vars, port, delay, jitter, error_rate, error_status, match_body, match_headers, no_cors, scenarios, scenario, stateful, handler } => {
+        Command::Mock { collection, saved, trace, vars, port, delay, jitter, error_rate, error_status, match_body, match_headers, no_cors, scenarios, scenario, stateful, handler } => {
             let (_, mut ws) = load::workspace(workspace)?;
-            let c = load::collection(&collection, &ws)?;
             vars.apply(&mut ws)?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = run::interrupt();
+            if let Some(wanted) = saved {
+                let dir = load::workspace_dir(workspace);
+                let d = mock::load(&dir)?.into_iter().find(|d| d.name == wanted || d.id == wanted).with_context(|| format!("no mock '{wanted}' in {}", dir.display()))?;
+                let addr = mock::start_definition(&d, &dir, &ws, tx, cancel.clone()).await?;
+                eprintln!("mock '{}' listening on http://{addr}", d.name);
+                serve_log(&mut rx, trace, cancel).await;
+                return Ok(0);
+            }
+            let spec = collection.context("a collection is required")?;
+            let c = load::collection(&spec, &ws)?;
+            vars.for_collection(&mut ws, &c, &spec)?;
             let scenarios = match scenarios { Some(p) => serde_json::from_str(&load::read(&p)?).with_context(|| format!("'{p}' is not a list of scenarios"))?, None => vec![] };
             let options = mock::Options { port, delay_ms: delay, jitter_ms: jitter, error_rate_pct: error_rate, error_status, match_body, match_headers, cors: !no_cors,
                 scenarios, default_scenario: scenario.unwrap_or_default(), stateful, handler: handler.map(|p| load::read(&p)).transpose()?.unwrap_or_default(), ..Default::default() };
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let cancel = run::interrupt();
             let addr = mock::start(c.clone(), packet_engine::scopes_for(&ws, Some(&c)), options, tx, cancel.clone()).await?;
             eprintln!("mock of '{}' listening on http://{addr}", c.name);
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    Some(h) = rx.recv() => println!("{} {} -> {} {}", h.method, h.path, h.status, h.matched.unwrap_or_default()),
-                }
-            }
+            serve_log(&mut rx, trace, cancel).await;
         }
         Command::Webhook { port, status, body } => {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -373,16 +461,47 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Command::Query { dataset, sql, params, format, limit, allow_mutations } => query(workspace, dataset, sql, params, &format, limit, allow_mutations).await?,
         Command::Import { file, out } => import(workspace, &file, out)?,
-        Command::Export { item, format, out } => {
+        Command::Export { item, format, out, with_environments } => {
             let (_, ws) = load::workspace(workspace)?;
+            if matches!(format.as_str(), "bruno" | "bruno-zip" | "opencollection") {
+                export_bruno(&load::collection(&item, &ws)?, &ws, &format, out.as_deref(), with_environments)?;
+                return Ok(0);
+            }
+            anyhow::ensure!(!with_environments, "--with-environments applies to the Bruno formats");
+            let warned = |(text, warnings): (String, Vec<String>)| { for w in warnings { eprintln!("warning: {w}"); } text };
             let text = match format.as_str() {
-                "v21" => packet_convert::export::collection_v21(&load::collection(&item, &ws)?),
+                "v21" => warned(packet_convert::export::collection_v21_with_warnings(&load::collection(&item, &ws)?)),
                 "openapi" => packet_convert::export::openapi(&load::collection(&item, &ws)?),
                 "environment" => packet_convert::export::environment(&load::environment(&item, &ws)?),
                 "native" => serde_json::to_string_pretty(&load::collection(&item, &ws)?)?,
                 f => anyhow::bail!("unknown export format '{f}'"),
             };
             emit(out.as_deref(), text.as_bytes())?;
+        }
+        Command::Convert { undo } => {
+            let dir = load::workspace_dir(workspace);
+            anyhow::ensure!(dir.is_dir(), "no workspace at {}", dir.display());
+            if undo {
+                let done = Store::undo_migration(&dir)?;
+                println!("put back {} original files; {} converted ones are in the backup folder", done.restored.len(), done.moved_aside.len());
+            } else if !Store::needs_conversion(&dir) {
+                println!("{} is already in the current format", dir.display());
+            } else {
+                let (store, ws) = Store::open(&dir)?;
+                for p in store.problems() { eprintln!("warning: {}: {}", p.path.display(), p.message); }
+                println!("converted {} collections and {} environments; the originals are in {}", ws.collections.len(), ws.environments.len(), dir.join("backup").display());
+                println!("older Packet versions cannot read the new files. The backup keeps secret values in plain text: delete it once you no longer need it");
+            }
+        }
+        Command::Backup { out, include_secrets } => backup(workspace, &out, include_secrets)?,
+        Command::Restore { file, into } => {
+            let dir = match into {
+                Some(d) => d,
+                None => load::workspace_dir(Some(workspace.context("say where to restore: --into <directory> or -w <workspace>")?)),
+            };
+            let bytes = std::fs::read(&file).with_context(|| format!("cannot read '{file}'"))?;
+            Store::restore_zip(&bytes, &dir)?;
+            println!("restored into {}", dir.display());
         }
         Command::Codegen { source, request, target, curl, vars } => codegen(workspace, &source, request, target, curl, vars)?,
         Command::Lint { source, ruleset } => return lint(workspace, &source, ruleset),
@@ -396,7 +515,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             emit(out.as_deref(), text.as_bytes())?;
         }
         Command::Mcp { collection, port, vars } => {
-            let (store, mut ws) = load::workspace(workspace)?;
+            // Without --collection the tools edit the workspace.
+            let (store, mut ws) = if collection.is_some() { load::workspace(workspace)? } else { load::workspace_for_write(workspace)? };
             match collection {
                 Some(spec) => {
                     let c = load::collection(&spec, &ws)?;
@@ -417,8 +537,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Command::Send { target, method, headers, data, include, insecure, vars } => {
-            return send(workspace, SendArgs { target, method, headers, data, include, insecure, vars }).await;
+        Command::Send { target, method, headers, data, include, insecure, prompts, vars } => {
+            return send(workspace, SendArgs { target, method, headers, data, include, insecure, prompts, vars }).await;
         }
     }
     Ok(0)

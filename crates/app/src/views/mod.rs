@@ -11,6 +11,14 @@ pub mod container;
 pub mod data;
 pub mod dialogs;
 pub mod env_editor;
+pub mod collnet;
+pub mod envtools;
+pub mod examples;
+pub mod prompts;
+pub mod reqdemo;
+#[cfg(test)]
+mod reqgui_tests;
+pub mod reqvars;
 pub mod environments;
 pub mod findreplace;
 pub mod git;
@@ -19,6 +27,8 @@ pub mod header;
 pub mod history;
 pub mod mocks;
 pub mod monitors;
+pub mod outside;
+pub mod reveal;
 #[cfg(test)]
 mod guirun_tests;
 pub mod pagekit;
@@ -66,11 +76,13 @@ pub const SECTIONS: &[SectionDef] = &[
 pub fn root(ui: &mut Ui, app: &mut AppState) {
     shortcuts::handle(ui.ctx(), app);
     vault::tick(ui.ctx(), app);
+    app.tick_workspace(ui.ctx());
     apispecs::tick(ui.ctx(), app);
     let p = pal(ui.ctx());
     let chrome = |fill| Frame::new().fill(fill);
     egui::Panel::top("header").exact_size(48.0).frame(chrome(p.chrome).inner_margin(Margin::symmetric(12, 8))).show_separator_line(false).show(ui, |ui| header::ui(ui, app));
     egui::Panel::bottom("status").exact_size(30.0).frame(chrome(p.chrome).inner_margin(Margin::symmetric(8, 2))).show_separator_line(false).show(ui, |ui| statusbar::ui(ui, app));
+    outside::frame(ui, app);
     egui::Panel::left("rail").exact_size(72.0).resizable(false).frame(chrome(p.chrome)).show_separator_line(false).show(ui, |ui| rail(ui, app));
     if app.ui.console_open {
         egui::Panel::bottom("bottom").resizable(true).default_size(230.0).size_range(120.0..=600.0).frame(chrome(p.sidebar).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| {
@@ -89,11 +101,15 @@ pub fn root(ui: &mut Ui, app: &mut AppState) {
             }
             egui::CentralPanel::default().frame(chrome(p.bg)).show(ui, |ui| work_area(ui, app));
         }
+        // Git commands would reload, and so convert, an old workspace.
+        Page::Full(_) if def.section == Section::Git && app.files.read_only => { egui::CentralPanel::default().frame(chrome(p.bg)).show(ui, |ui| widgets::empty_state(ui, Icon::Git, "Git is off while read-only", "Convert this workspace to use version control from Packet.")); }
         Page::Full(page) => { egui::CentralPanel::default().frame(chrome(p.bg).inner_margin(Margin::same(18))).show(ui, |ui| page(ui, app)); }
     }
     console_window(ui.ctx(), app);
     dialogs::show(ui.ctx(), app);
+    prompts::show(ui.ctx(), app);
     palette::show(ui.ctx(), app);
+    outside::modals(ui.ctx(), app);
     widgets::confirm::show(ui.ctx(), app);
     app.toasts.show(ui.ctx());
     app.run_actions(ui.ctx());
@@ -117,6 +133,8 @@ fn rail(ui: &mut Ui, app: &mut AppState) {
             let color = if on { p.accent } else if r.hovered() { p.text } else { p.dim };
             icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center() - vec2(0.0, if compact { 0.0 } else { 7.0 }), vec2(18.0, 18.0)), d.icon, color);
             if !compact { ui.painter().text(rect.center() + vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, d.label, theme::ui_font(10.0), if on { p.text } else { p.dim }); }
+            // A linked specification changed and waits for review.
+            if d.section == Section::ApiSpecs && !app.apispecs.sync.found.is_empty() { ui.painter().circle_filled(egui::pos2(rect.center().x + 12.0, rect.center().y - if compact { 8.0 } else { 16.0 }), 4.0, p.warn); }
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, d.label));
             if r.clicked() {
                 if on && matches!(d.page, Page::Work(_)) { app.ui.sidebar_open = !app.ui.sidebar_open; }
